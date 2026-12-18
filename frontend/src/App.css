@@ -1,0 +1,77 @@
+.app {
+  display: flex;
+  height: 100vh;
+  overflow: hidden;
+  background: #0f0f12;
+  color: #e8e8ea;
+  font-family: system-ui, 'Segoe UI', Roboto, sans-serif;
+}
+
+.app-main {
+  flex: 1;
+  overflow-y: auto;
+  padding: 24px;
+  background: #0f0f12;
+}
+
+.page-container {
+  max-width: 1200px;
+  margin: 0 auto;
+}
+
+.page-header {
+  margin-bottom: 32px;
+}
+
+.page-title {
+  font-size: 28px;
+  font-weight: 700;
+  color: #e8e8ea;
+  margin: 0 0 8px;
+}
+
+.page-subtitle,
+.page-description {
+  font-size: 14px;
+  color: #9494a0;
+  margin: 0;
+  line-height: 1.5;
+}
+
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: #c084fc;
+  color: #0f0f12;
+  border: none;
+  border-radius: 8px;
+  padding: 10px 20px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, transform 0.1s;
+}
+
+.btn-primary:hover {
+  background: #d8b4fe;
+}
+
+.btn-primary:active {
+  transform: scale(0.98);
+}
+
+.btn-icon {
+  width: 16px;
+  height: 16px;
+}
+
+@media (max-width: 768px) {
+  .app-main {
+    padding: 16px;
+  }
+
+  .page-title {
+    font-size: 22px;
+  }
+}
