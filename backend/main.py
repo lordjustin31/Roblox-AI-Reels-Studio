@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -5,8 +6,32 @@ from typing import Optional, List
 
 try:
     from . import models, schemas, crud, database
+    from .ai import (
+        init_ai_client,
+        shutdown_ai_client,
+        get_ai_client,
+    )
+    from .ai.exceptions import AIConfigurationError
 except ImportError:
     import models, schemas, crud, database
+    from ai import (
+        init_ai_client,
+        shutdown_ai_client,
+        get_ai_client,
+    )
+    from ai.exceptions import AIConfigurationError
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application lifespan: initialize AI client on startup, close on shutdown.
+
+    Missing AI_API_KEY does not prevent startup; existing APIs continue working.
+    """
+    init_ai_client()
+    yield
+    await shutdown_ai_client()
+
 
 # Create database tables on startup
 models.Base.metadata.create_all(bind=database.engine)
@@ -14,7 +39,8 @@ models.Base.metadata.create_all(bind=database.engine)
 app = FastAPI(
     title="Roblox AI Reels Studio",
     description="AI-powered Roblox storytelling video production platform",
-    version="0.1.0"
+    version="0.1.0",
+    lifespan=lifespan,
 )
 
 
@@ -31,6 +57,29 @@ def health_check():
     return {
         "status": "healthy",
         "application": "Roblox AI Reels Studio"
+    }
+
+
+@app.get("/api/ai/health")
+async def ai_health_check():
+    """Return AI provider health status.
+
+    Never exposes API keys or raw upstream error responses.
+    Existing application APIs continue working regardless of AI configuration.
+    """
+    try:
+        client = get_ai_client()
+    except AIConfigurationError as exc:
+        return {
+            "status": "unconfigured",
+            "provider": "omniroute",
+            "detail": exc.message,
+        }
+    health = await client.health_check()
+    return {
+        "status": health.status,
+        "provider": health.provider,
+        "detail": health.detail,
     }
 
 
