@@ -44,6 +44,7 @@ function getPathFromHash(): string {
 export function App() {
   const [activeItem, setActiveItem] = useState('dashboard');
   const [isCollapsed, setIsCollapsed] = useState(false);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
 
   useEffect(() => {
     const handleHashChange = () => {
@@ -65,18 +66,33 @@ export function App() {
 
   return (
     <div className="app">
+      <button
+        className="sidebar-mobile-trigger"
+        aria-label="Toggle navigation"
+        onClick={() => setIsSidebarOpen((prev) => !prev)}
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <line x1="3" y1="12" x2="21" y2="12" />
+          <line x1="3" y1="6" x2="21" y2="6" />
+          <line x1="3" y1="18" x2="21" y2="18" />
+        </svg>
+      </button>
       <Sidebar
         activeItem={activeItem}
         onItemSelect={(id) => {
           setActiveItem(id);
           window.location.hash = NAV_ID_TO_PATH[id];
+          setIsSidebarOpen(false);
         }}
         isCollapsed={isCollapsed}
         onToggle={() => setIsCollapsed((prev) => !prev)}
+        isOpen={isSidebarOpen}
       />
       <div className="app-main">
         <PageComponent />
       </div>
+
+      {isSidebarOpen && <div className="sidebar-overlay" onClick={() => setIsSidebarOpen(false)} />}
     </div>
   );
 }

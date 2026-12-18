@@ -24,10 +24,10 @@ const NAV_ITEMS: NavigationItem[] = [
   { id: 'settings', label: 'Settings', href: '/settings', icon: <SettingsIcon /> },
 ];
 
-export function Sidebar({ activeItem, onItemSelect, isCollapsed, onToggle }: { activeItem: string; onItemSelect: (id: string) => void; isCollapsed: boolean; onToggle: () => void; }) {
+export function Sidebar({ activeItem, onItemSelect, isCollapsed, onToggle, isOpen }: { activeItem: string; onItemSelect: (id: string) => void; isCollapsed: boolean; onToggle: () => void; isOpen?: boolean; }) {
 
   return (
-    <aside className={`sidebar ${isCollapsed ? 'sidebar-collapsed' : ''}`}>
+    <aside className={`sidebar ${isCollapsed ? 'sidebar-collapsed' : ''} ${isOpen ? 'sidebar-open' : ''}`}>
       <div className="sidebar-header">
         <button className="brand" aria-label="Roblox AI Reels Studio">
           <svg className="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

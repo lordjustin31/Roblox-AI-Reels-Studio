@@ -11,7 +11,7 @@ export function RecentProjects({ projects }: RecentProjectsProps) {
       <div className="section-header">
         <h2 className="section-title">Recent Projects</h2>
         <p className="section-subtitle">
-          Sample/demo projects only — no actual AI videos have been generated yet.
+          Your most recently updated projects from your workspace.
         </p>
       </div>
       <div className="projects-list">

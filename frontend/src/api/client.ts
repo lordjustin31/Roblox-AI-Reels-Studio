@@ -8,6 +8,7 @@
  */
 
 import { API_CONFIG } from './config';
+import type { Project, ProjectCreate, ProjectUpdate, ProjectListResponse } from '@/types';
 
 export class ApiError extends Error {
   status: number;
@@ -59,7 +60,11 @@ async function request<T = unknown>(
     );
   }
 
-  // Some endpoints may return empty bodies (e.g. 204 No Content)
+  // 204 No Content and 205 Reset Content have no body; do not attempt to parse.
+  if (response.status === 204 || response.status === 205) {
+    return undefined as unknown as T;
+  }
+
   const contentType = response.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
     return (await response.json()) as T;
@@ -118,4 +123,42 @@ export async function healthCheck(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * Fetch all projects from the backend.
+ */
+export async function fetchProjects(): Promise<ProjectListResponse> {
+  return get<ProjectListResponse>(API_CONFIG.ENDPOINTS.PROJECTS);
+}
+
+/**
+ * Fetch a single project by ID.
+ */
+export async function fetchProject(projectId: number): Promise<Project> {
+  return get<Project>(`${API_CONFIG.ENDPOINTS.PROJECTS}/${projectId}`);
+}
+
+/**
+ * Create a new project.
+ */
+export async function createProject(project: ProjectCreate): Promise<Project> {
+  return post<Project>(API_CONFIG.ENDPOINTS.PROJECTS, project);
+}
+
+/**
+ * Update an existing project by ID.
+ */
+export async function updateProject(
+  projectId: number,
+  updates: ProjectUpdate
+): Promise<Project> {
+  return put<Project>(`${API_CONFIG.ENDPOINTS.PROJECTS}/${projectId}`, updates);
+}
+
+/**
+ * Delete a project by ID.
+ */
+export async function deleteProject(projectId: number): Promise<void> {
+  return del<void>(`${API_CONFIG.ENDPOINTS.PROJECTS}/${projectId}`);
 }

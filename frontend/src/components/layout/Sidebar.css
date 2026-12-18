@@ -43,12 +43,12 @@
 }
 
 .brand-text {
-  display: none;
+  display: inline-block;
   white-space: nowrap;
 }
 
 .sidebar.sidebar-collapsed .brand-text {
-  display: inline-block;
+  display: none;
 }
 
 .toggle-btn {
@@ -140,6 +140,22 @@
 .sidebar-mobile-trigger:hover {
   background: #2a2a35;
   color: #e8e8ea;
+}
+
+.sidebar-overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+  z-index: 90;
+}
+
+.sidebar.sidebar-open {
+  transform: translateX(0);
+}
+
+.sidebar.sidebar-open ~ .sidebar-overlay {
+  display: block;
 }
 
 @media (max-width: 768px) {

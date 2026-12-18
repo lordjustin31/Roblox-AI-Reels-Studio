@@ -6,16 +6,39 @@
  * or generated content is claimed to exist.
  */
 
-export type ProjectStatus = 'draft' | 'planning' | 'generating' | 'completed' | 'archived';
+export type ProjectStatus = 'planning' | 'draft' | 'in_progress' | 'completed';
 
 export interface Project {
-  id: string;
+  id: number;
   title: string;
+  description: string | null;
   status: ProjectStatus;
   duration: number; // in seconds
-  lastModified: string; // ISO date string
-  description?: string;
-  thumbnail?: string;
+  created_at: string; // ISO date string from backend
+  updated_at: string; // ISO date string from backend
+}
+
+export interface ProjectCreate {
+  title: string;
+  description?: string | null;
+  status?: ProjectStatus;
+  duration?: number;
+}
+
+export interface ProjectUpdate {
+  title?: string;
+  description?: string | null;
+  status?: ProjectStatus;
+  duration?: number;
+}
+
+export interface ProjectListResponse {
+  projects: Project[];
+  total: number;
+}
+
+export interface ApiErrorBody {
+  detail?: string;
 }
 
 export interface WorkflowStage {

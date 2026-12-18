@@ -25,7 +25,7 @@ export function ProjectCard({ project }: ProjectCardProps) {
         <p className="project-meta">
           Duration {Math.floor(project.duration / 60)}:{String(project.duration % 60).padStart(2, '0')}
           &nbsp;•&nbsp;
-          Last modified {new Date(project.lastModified).toLocaleDateString()}
+          Last updated {new Date(project.updated_at).toLocaleDateString()}
         </p>
       </div>
     </article>

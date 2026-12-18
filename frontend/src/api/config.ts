@@ -6,16 +6,17 @@
  * per environment without modifying source code.
  *
  * Available environment variables:
- *   VITE_API_BASE_URL  - Base URL of the FastAPI backend (default: http://127.0.0.1:8000)
+ *   VITE_API_BASE_URL  - Base URL of the FastAPI backend (default: '' — relative requests use the Vite proxy)
  */
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 
 export const API_CONFIG = {
   BASE_URL: API_BASE_URL,
   ENDPOINTS: {
     HEALTH: '/api/health',
     ROOT: '/',
+    PROJECTS: '/api/projects',
   } as const,
 };
 

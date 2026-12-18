@@ -1,53 +1,26 @@
+import {
+  useState,
+  useEffect,
+  useCallback,
+} from 'react';
 import type { Project, WorkflowStage } from '@/types';
 import { DashboardStatsGrid } from '@/components/dashboard/StatCard';
 import { RecentProjects } from '@/components/dashboard/RecentProjects';
 import { ProductionWorkflow } from '@/components/dashboard/ProductionWorkflow';
+import { fetchProjects, ApiError } from '@/api/client';
+import type { ApiErrorBody } from '@/types';
+import '@/components/dashboard/Dashboard.css';
 
 /**
  * Dashboard - Main landing page for Roblox AI Reels Studio.
  *
- * All project data shown here is explicitly labeled sample/demo data.
- * No actual AI videos or generated content is claimed to exist.
+ * Project statistics and recent projects are fetched from the real backend
+ * at /api/projects. Sample/demo project records have been removed — only
+ * actual backend records are displayed.
+ *
+ * Generated videos are shown as zero until real video generation and
+ * export are implemented in a future milestone.
  */
-
-const SAMPLE_PROJECTS: Project[] = [
-  {
-    id: 'proj-001',
-    title: 'Neon City Mystery',
-    status: 'completed',
-    duration: 58,
-    lastModified: '2026-12-17T14:30:00Z',
-    description: 'A cyberpunk-inspired short set in a rainy Roblox metropolis.',
-    thumbnail: undefined,
-  },
-  {
-    id: 'proj-002',
-    title: 'Forest Quest',
-    status: 'draft',
-    duration: 0,
-    lastModified: '2026-12-15T09:15:00Z',
-    description: 'Early storyboard for a fantasy adventure in an enchanted Roblox forest.',
-    thumbnail: undefined,
-  },
-  {
-    id: 'proj-003',
-    title: 'Space Station Escape',
-    status: 'planning',
-    duration: 0,
-    lastModified: '2026-12-14T20:45:00Z',
-    description: 'Sci-fi escape story aboard a lunar research station.',
-    thumbnail: undefined,
-  },
-  {
-    id: 'proj-004',
-    title: 'Café Chronicles',
-    status: 'draft',
-    duration: 0,
-    lastModified: '2026-12-12T11:20:00Z',
-    description: 'Slice-of-life story set in a cozy Roblox neighborhood café.',
-    thumbnail: undefined,
-  },
-];
 
 const WORKFLOW_STAGES: WorkflowStage[] = [
   {
@@ -94,20 +67,85 @@ const WORKFLOW_STAGES: WorkflowStage[] = [
   },
 ];
 
-const DASHBOARD_STATS = {
-  totalProjects: SAMPLE_PROJECTS.length,
-  videosGenerated: SAMPLE_PROJECTS.filter((p) => p.status === 'completed').length,
-  draftProjects: SAMPLE_PROJECTS.filter((p) => p.status === 'draft').length,
-};
-
 export function Dashboard() {
+  const [projects, setProjects] = useState<Project[]>([]);
+  // Backend-reported total number of projects (may differ from projects.length
+  // if pagination is added later).
+  const [totalProjectsFromBackend, setTotalProjectsFromBackend] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadProjects = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await fetchProjects();
+      setProjects(data.projects);
+      setTotalProjectsFromBackend(data.total);
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? `Failed to load projects: ${(err.body as ApiErrorBody)?.detail || err.status}`
+          : 'Failed to load projects'
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadProjects();
+  }, [loadProjects]);
+
+  const totalProjects = totalProjectsFromBackend;
+  const draftProjects = projects.filter((p) => p.status === 'draft').length;
+  // videosGenerated is zero until real video generation/export exists.
+  const videosGenerated = 0;
+
+  if (loading) {
+    return (
+      <main className="dashboard-page">
+        <header className="dashboard-header">
+          <div className="header-content">
+            <h1 className="page-title">Dashboard</h1>
+            <p className="page-subtitle">
+              Welcome back to Roblox AI Reels Studio.
+            </p>
+          </div>
+          <div className="header-actions">
+            <button className="btn-primary" aria-label="Create New Video">
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+                className="btn-icon"
+              >
+                <line x1="12" y1="5" x2="12" y2="19" />
+                <line x1="5" y1="12" x2="19" y2="12" />
+              </svg>
+              Create New Video
+            </button>
+          </div>
+        </header>
+        <div className="empty-state">
+          <p>Loading dashboard...</p>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <main className="dashboard-page">
       <header className="dashboard-header">
         <div className="header-content">
           <h1 className="page-title">Dashboard</h1>
           <p className="page-subtitle">
-            Welcome back to Roblox AI Reels Studio. All data shown below is sample/demo data.
+            Welcome back to Roblox AI Reels Studio. Your projects and statistics
+            are loaded from your workspace.
           </p>
         </div>
         <div className="header-actions">
@@ -130,9 +168,21 @@ export function Dashboard() {
         </div>
       </header>
 
-      <DashboardStatsGrid stats={DASHBOARD_STATS} />
+      {error && (
+        <div className="alert alert-error" style={{ margin: '0 0 24px 0' }}>
+          {error}
+        </div>
+      )}
 
-      <RecentProjects projects={SAMPLE_PROJECTS} />
+      <DashboardStatsGrid
+        stats={{
+          totalProjects,
+          videosGenerated,
+          draftProjects,
+        }}
+      />
+
+      <RecentProjects projects={projects} />
 
       <ProductionWorkflow stages={WORKFLOW_STAGES} />
     </main>
