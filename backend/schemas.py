@@ -174,5 +174,17 @@ class SceneListResponse(BaseModel):
     total: int
 
 
+# ---------------------------------------------------------------------------
+# Scene reorder request schema
+# ---------------------------------------------------------------------------
+
+
+class SceneReorderRequest(BaseModel):
+    """Schema for reordering scenes within a story."""
+
+    story_id: int = Field(..., description="ID of the parent story")
+    scene_ids: List[int] = Field(..., description="Scene IDs in desired order")
+
+
 # Resolve forward reference for StoryResponse.scenes
 StoryResponse.model_rebuild()

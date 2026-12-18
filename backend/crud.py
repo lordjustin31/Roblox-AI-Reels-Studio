@@ -2,6 +2,7 @@
 
 from typing import List, Optional
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 try:
     from . import models, schemas
@@ -59,5 +60,285 @@ def delete_project(db: Session, project_id: int) -> bool:
         return False
 
     db.delete(db_project)
+    db.commit()
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Story CRUD operations
+# ---------------------------------------------------------------------------
+
+
+def get_story(db: Session, story_id: int) -> Optional[models.Story]:
+    """Retrieve a single story by its ID."""
+    return db.query(models.Story).filter(models.Story.id == story_id).first()
+
+
+def get_stories(
+    db: Session,
+    skip: int = 0,
+    limit: int = 100,
+    project_id: Optional[int] = None,
+) -> List[models.Story]:
+    """Retrieve stories with optional pagination and project filtering.
+
+    When ``project_id`` is provided, only stories belonging to that project are
+    returned. Results are ordered by story ID for stable pagination.
+    """
+    query = db.query(models.Story)
+    if project_id is not None:
+        query = query.filter(models.Story.project_id == project_id)
+    return query.order_by(models.Story.id).offset(skip).limit(limit).all()
+
+
+def count_stories(db: Session, project_id: Optional[int] = None) -> int:
+    """Return the count of stories, optionally filtered by project_id."""
+    query = db.query(models.Story)
+    if project_id is not None:
+        query = query.filter(models.Story.project_id == project_id)
+    return query.count()
+
+
+def create_story(db: Session, story: schemas.StoryCreate) -> models.Story:
+    """Create a new story linked to a project.
+
+    Raises IntegrityError if the parent project does not exist.
+    """
+    db_story = models.Story(
+        project_id=story.project_id,
+        title=story.title,
+        hook=story.hook,
+        theme=story.theme,
+        language=story.language,
+        status=story.status,
+        estimated_duration_seconds=story.estimated_duration_seconds,
+    )
+    db.add(db_story)
+    db.commit()
+    db.refresh(db_story)
+    return db_story
+
+# ---------------------------------------------------------------------------
+# Scene CRUD operations
+# ---------------------------------------------------------------------------
+
+
+def get_scene(db: Session, scene_id: int) -> Optional[models.Scene]:
+    """Retrieve a single scene by its ID."""
+    return db.query(models.Scene).filter(models.Scene.id == scene_id).first()
+
+
+def get_scenes(
+    db: Session,
+    skip: int = 0,
+    limit: int = 100,
+    story_id: Optional[int] = None,
+) -> List[models.Scene]:
+    """Retrieve scenes with optional pagination and story filtering.
+
+    When ``story_id`` is provided, only scenes belonging to that story are
+    returned. Results are ordered by ``order_index`` for deterministic output.
+    """
+    query = db.query(models.Scene)
+    if story_id is not None:
+        query = query.filter(models.Scene.story_id == story_id)
+    return query.order_by(models.Scene.order_index).offset(skip).limit(limit).all()
+
+
+def count_scenes(db: Session, story_id: Optional[int] = None) -> int:
+    """Return the count of scenes, optionally filtered by story_id."""
+    query = db.query(models.Scene)
+    if story_id is not None:
+        query = query.filter(models.Scene.story_id == story_id)
+    return query.count()
+
+
+def create_scene(db: Session, scene: schemas.SceneCreate) -> models.Scene:
+    """Create a new scene linked to a story.
+
+    Raises IntegrityError if the parent story does not exist, or if
+    ``scene_number`` / ``order_index`` violates the unique constraints.
+    """
+    db_scene = models.Scene(
+        story_id=scene.story_id,
+        scene_number=scene.scene_number,
+        order_index=scene.order_index,
+        title=scene.title,
+        description=scene.description,
+        dialogue_en=scene.dialogue_en,
+        dialogue_filipino=scene.dialogue_filipino,
+        duration_seconds=scene.duration_seconds,
+        visual_prompt=scene.visual_prompt,
+        audio_cues=scene.audio_cues,
+        status=scene.status,
+    )
+    db.add(db_scene)
+    db.commit()
+    db.refresh(db_scene)
+    return db_scene
+
+
+def update_scene(
+    db: Session,
+    scene_id: int,
+    scene_update: schemas.SceneUpdate,
+) -> Optional[models.Scene]:
+    """Update an existing scene by ID. Only provided fields are modified.
+
+    Returns None if the scene is not found.
+    """
+    db_scene = get_scene(db, scene_id)
+    if not db_scene:
+        return None
+
+    update_data = scene_update.model_dump(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(db_scene, field, value)
+
+    db.commit()
+    db.refresh(db_scene)
+    return db_scene
+
+
+def delete_scene(db: Session, scene_id: int) -> bool:
+    """Delete a scene by ID. Returns True if deleted, False if not found."""
+    db_scene = get_scene(db, scene_id)
+    if not db_scene:
+        return False
+
+    db.delete(db_scene)
+    db.commit()
+    return True
+
+
+def reorder_scenes(
+    db: Session,
+    story_id: int,
+    scene_ids: List[int],
+) -> List[models.Scene]:
+    """Reorder scenes within a story by assigning new sequential positions.
+
+    The operation runs in a single transaction:
+
+    1. All scenes belonging to ``story_id`` are loaded.
+    2. ``scene_ids`` is validated: no duplicates, every ID exists, every ID
+       belongs to the specified story, and the set matches exactly (no missing,
+       no extra) unless both lists are empty.
+    3. Temporary unique ``order_index`` values below the current minimum are
+       assigned to break existing unique constraints, then flushed.
+    4. Final sequential values are assigned: ``order_index`` (0-based) and
+       ``scene_number`` (1-based) matching the requested order.
+    5. Scenes are returned in their final order.
+
+    Raises ValueError for validation failures.
+    Raises IntegrityError for database constraint violations (rolled back).
+    """
+    # Load all scenes for the story, ordered by current order_index.
+    existing_scenes = (
+        db.query(models.Scene)
+        .filter(models.Scene.story_id == story_id)
+        .order_by(models.Scene.order_index)
+        .all()
+    )
+    existing_ids = {s.id for s in existing_scenes}
+    scene_by_id = {s.id: s for s in existing_scenes}
+
+    # --- Validation ---
+    # Reject duplicate IDs in the request.
+    if len(scene_ids) != len(set(scene_ids)):
+        raise ValueError("Duplicate scene IDs in reorder request")
+
+    # Reject IDs that do not belong to the specified story.
+    unknown_ids = [sid for sid in scene_ids if sid not in scene_by_id]
+    if unknown_ids:
+        raise ValueError(
+            f"Scene IDs not found in story {story_id}: {unknown_ids}"
+        )
+
+    # Reject incomplete scene lists (missing scenes).
+    missing_ids = list(existing_ids - set(scene_ids))
+    if missing_ids:
+        raise ValueError(
+            f"Missing scene IDs for story {story_id}: {missing_ids}"
+        )
+
+    # Reject empty list when the story contains scenes.
+    if not scene_ids and existing_ids:
+        raise ValueError(
+            f"Story {story_id} has {len(existing_ids)} scenes; empty reorder list not allowed"
+        )
+
+    # Permit empty list when the story has no scenes.
+    if not scene_ids and not existing_ids:
+        return []
+
+    # --- Transactional reorder ---
+    try:
+        # Determine the minimum existing order_index to place temp values below it.
+        min_order = min(s.order_index for s in existing_scenes)
+
+        # Pass 1: assign unique temporary order_index AND scene_number values
+        # below the minimum to avoid unique constraint violations during the swap.
+        # Use negative offsets so temp values are guaranteed unique and below min.
+        for offset, scene in enumerate(existing_scenes):
+            scene.order_index = min_order - 1 - offset
+            scene.scene_number = -1 - offset  # temp negative scene_number
+
+        db.flush()
+
+        # Pass 2: assign final sequential values in the requested order.
+        for position, scene_id in enumerate(scene_ids):
+            scene = scene_by_id[scene_id]
+            scene.order_index = position
+            scene.scene_number = position + 1
+
+        db.commit()
+
+    except IntegrityError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+    # Return scenes in their final order (by new order_index).
+    return (
+        db.query(models.Scene)
+        .filter(models.Scene.story_id == story_id)
+        .order_by(models.Scene.order_index)
+        .all()
+    )
+def update_story(
+    db: Session,
+    story_id: int,
+    story_update: schemas.StoryUpdate,
+) -> Optional[models.Story]:
+    """Update an existing story by ID. Only provided fields are modified.
+
+    Returns None if the story is not found.
+    """
+    db_story = get_story(db, story_id)
+    if not db_story:
+        return None
+
+    update_data = story_update.model_dump(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(db_story, field, value)
+
+    db.commit()
+    db.refresh(db_story)
+    return db_story
+
+
+def delete_story(db: Session, story_id: int) -> bool:
+    """Delete a story by ID. Returns True if deleted, False if not found.
+
+    Associated scenes are cascade-deleted via the relationship cascade.
+    """
+    db_story = get_story(db, story_id)
+    if not db_story:
+        return False
+
+    db.delete(db_story)
     db.commit()
     return True
