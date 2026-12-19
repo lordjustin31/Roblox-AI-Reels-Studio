@@ -17,6 +17,11 @@ export const API_CONFIG = {
     HEALTH: '/api/health',
     ROOT: '/',
     PROJECTS: '/api/projects',
+    STORIES: '/api/stories',
+    SAVE_GENERATED_STORY: '/api/stories/save-generated',
+    SCENES: '/api/scenes',
+    AI: '/api/ai',
+    AI_GENERATE_STORY: '/api/ai/generate-story',
   } as const,
 };
 

@@ -8,7 +8,24 @@
  */
 
 import { API_CONFIG } from './config';
-import type { Project, ProjectCreate, ProjectUpdate, ProjectListResponse } from '@/types';
+import type {
+  Project,
+  ProjectCreate,
+  ProjectUpdate,
+  ProjectListResponse,
+  StoryCreate,
+  StoryUpdate,
+  StoryResponse,
+  StoryListResponse,
+  SceneCreate,
+  SceneUpdate,
+  SceneResponse,
+  SceneListResponse,
+  SceneReorderRequest,
+  StoryGenerationRequest,
+  StoryGenerationResponse,
+  StorySaveRequest,
+} from '@/types';
 
 export class ApiError extends Error {
   status: number;
@@ -161,4 +178,147 @@ export async function updateProject(
  */
 export async function deleteProject(projectId: number): Promise<void> {
   return del<void>(`${API_CONFIG.ENDPOINTS.PROJECTS}/${projectId}`);
+}
+
+// ---------------------------------------------------------------------------
+// Story API functions
+// ---------------------------------------------------------------------------
+
+/**
+ * Fetch stories with optional pagination and project filtering.
+ */
+export async function fetchStories(
+  projectId?: number,
+  skip = 0,
+  limit = 100
+): Promise<StoryListResponse> {
+  const params = new URLSearchParams();
+  if (projectId !== undefined) params.set('project_id', String(projectId));
+  params.set('skip', String(skip));
+  params.set('limit', String(limit));
+  return get<StoryListResponse>(`${API_CONFIG.ENDPOINTS.STORIES}?${params.toString()}`);
+}
+
+/**
+ * Fetch a single story by ID (includes scenes).
+ */
+export async function fetchStory(storyId: number): Promise<StoryResponse> {
+  return get<StoryResponse>(`${API_CONFIG.ENDPOINTS.STORIES}/${storyId}`);
+}
+
+/**
+ * Create a new story linked to a project.
+ */
+export async function createStory(story: StoryCreate): Promise<StoryResponse> {
+  return post<StoryResponse>(API_CONFIG.ENDPOINTS.STORIES, story);
+}
+
+/**
+ * Update an existing story by ID.
+ */
+export async function updateStory(
+  storyId: number,
+  updates: StoryUpdate
+): Promise<StoryResponse> {
+  return put<StoryResponse>(`${API_CONFIG.ENDPOINTS.STORIES}/${storyId}`, updates);
+}
+
+/**
+ * Delete a story by ID. Associated scenes are cascade-deleted.
+ */
+export async function deleteStory(storyId: number): Promise<void> {
+  return del<void>(`${API_CONFIG.ENDPOINTS.STORIES}/${storyId}`);
+}
+
+// ---------------------------------------------------------------------------
+// Scene API functions
+// ---------------------------------------------------------------------------
+
+/**
+ * Fetch scenes with optional pagination and story filtering.
+ */
+export async function fetchScenes(
+  storyId?: number,
+  skip = 0,
+  limit = 100
+): Promise<SceneListResponse> {
+  const params = new URLSearchParams();
+  if (storyId !== undefined) params.set('story_id', String(storyId));
+  params.set('skip', String(skip));
+  params.set('limit', String(limit));
+  return get<SceneListResponse>(`${API_CONFIG.ENDPOINTS.SCENES}?${params.toString()}`);
+}
+
+/**
+ * Fetch a single scene by ID.
+ */
+export async function fetchScene(sceneId: number): Promise<SceneResponse> {
+  return get<SceneResponse>(`${API_CONFIG.ENDPOINTS.SCENES}/${sceneId}`);
+}
+
+/**
+ * Create a new scene linked to a story.
+ */
+export async function createScene(scene: SceneCreate): Promise<SceneResponse> {
+  return post<SceneResponse>(API_CONFIG.ENDPOINTS.SCENES, scene);
+}
+
+/**
+ * Update an existing scene by ID.
+ */
+export async function updateScene(
+  sceneId: number,
+  updates: SceneUpdate
+): Promise<SceneResponse> {
+  return put<SceneResponse>(`${API_CONFIG.ENDPOINTS.SCENES}/${sceneId}`, updates);
+}
+
+/**
+ * Delete a scene by ID.
+ */
+export async function deleteScene(sceneId: number): Promise<void> {
+  return del<void>(`${API_CONFIG.ENDPOINTS.SCENES}/${sceneId}`);
+}
+
+/**
+ * Reorder scenes within a story.
+ */
+export async function reorderScenes(
+  payload: SceneReorderRequest
+): Promise<SceneResponse[]> {
+  return post<SceneResponse[]>(`${API_CONFIG.ENDPOINTS.SCENES}/reorder`, payload);
+}
+
+// ---------------------------------------------------------------------------
+// AI story generation API functions
+// ---------------------------------------------------------------------------
+
+/**
+ * Generate a story from a premise via the AI provider.
+ * Does NOT persist anything to the database.
+ */
+export async function generateStory(
+  request: StoryGenerationRequest
+): Promise<StoryGenerationResponse> {
+  return post<StoryGenerationResponse>(
+    API_CONFIG.ENDPOINTS.AI_GENERATE_STORY,
+    request
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Save generated story API functions
+// ---------------------------------------------------------------------------
+
+/**
+ * Save a user-reviewed generated story and its scenes to the database.
+ * Persists the story and all scenes in a single backend transaction.
+ */
+export async function saveGeneratedStory(
+  request: StorySaveRequest
+): Promise<StoryResponse> {
+  return post<StoryResponse>(
+    API_CONFIG.ENDPOINTS.SAVE_GENERATED_STORY,
+    request
+  );
 }

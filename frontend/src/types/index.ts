@@ -37,6 +37,190 @@ export interface ProjectListResponse {
   total: number;
 }
 
+// ---------------------------------------------------------------------------
+// Story types (matching backend schemas.py)
+// ---------------------------------------------------------------------------
+
+export type StoryStatus = 'draft' | 'generating' | 'completed' | 'failed';
+export type StoryLanguage = 'en' | 'fil' | 'mixed';
+
+export interface Story {
+  id: number;
+  project_id: number;
+  title: string;
+  hook: string | null;
+  theme: string | null;
+  language: StoryLanguage;
+  status: StoryStatus;
+  estimated_duration_seconds: number;
+  created_at: string;
+  updated_at: string;
+  scenes: Scene[];
+}
+
+export interface StoryCreate {
+  project_id: number;
+  title: string;
+  hook?: string | null;
+  theme?: string | null;
+  language?: StoryLanguage;
+  status?: StoryStatus;
+  estimated_duration_seconds?: number;
+}
+
+export interface StoryUpdate {
+  title?: string;
+  hook?: string | null;
+  theme?: string | null;
+  language?: StoryLanguage;
+  status?: StoryStatus;
+  estimated_duration_seconds?: number;
+}
+
+export interface StoryResponse {
+  id: number;
+  project_id: number;
+  title: string;
+  hook: string | null;
+  theme: string | null;
+  language: StoryLanguage;
+  status: StoryStatus;
+  estimated_duration_seconds: number;
+  scenes: SceneResponse[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StoryListResponse {
+  stories: StoryResponse[];
+  total: number;
+}
+
+// ---------------------------------------------------------------------------
+// Scene types (matching backend schemas.py)
+// ---------------------------------------------------------------------------
+
+export type SceneStatus = 'pending' | 'completed';
+
+export interface Scene {
+  id: number;
+  story_id: number;
+  scene_number: number;
+  order_index: number;
+  title: string;
+  description: string | null;
+  dialogue_en: string[] | null;
+  dialogue_filipino: string[] | null;
+  duration_seconds: number | null;
+  visual_prompt: string | null;
+  audio_cues: string | null;
+  status: SceneStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SceneCreate {
+  story_id: number;
+  scene_number: number;
+  order_index: number;
+  title: string;
+  description?: string | null;
+  dialogue_en?: string[] | null;
+  dialogue_filipino?: string[] | null;
+  duration_seconds?: number | null;
+  visual_prompt?: string | null;
+  audio_cues?: string | null;
+  status?: SceneStatus;
+}
+
+export interface SceneUpdate {
+  scene_number?: number;
+  order_index?: number;
+  title?: string;
+  description?: string | null;
+  dialogue_en?: string[] | null;
+  dialogue_filipino?: string[] | null;
+  duration_seconds?: number | null;
+  visual_prompt?: string | null;
+  audio_cues?: string | null;
+  status?: SceneStatus;
+}
+
+export interface SceneResponse {
+  id: number;
+  story_id: number;
+  scene_number: number;
+  order_index: number;
+  title: string;
+  description: string | null;
+  dialogue_en: string[] | null;
+  dialogue_filipino: string[] | null;
+  duration_seconds: number | null;
+  visual_prompt: string | null;
+  audio_cues: string | null;
+  status: SceneStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SceneListResponse {
+  scenes: SceneResponse[];
+  total: number;
+}
+
+export interface SceneReorderRequest {
+  story_id: number;
+  scene_ids: number[];
+}
+
+// ---------------------------------------------------------------------------
+// AI story generation types (matching backend ai/story_generator.py)
+// ---------------------------------------------------------------------------
+
+export interface StoryGenerationRequest {
+  premise: string;
+  language: StoryLanguage;
+  target_duration_seconds: number;
+  scene_count: number;
+}
+
+export interface GeneratedScene {
+  scene_number: number;
+  order_index: number;
+  title: string;
+  description: string | null;
+  dialogue_en: string[] | null;
+  dialogue_filipino: string[] | null;
+  duration_seconds: number | null;
+  visual_prompt: string | null;
+  audio_cues: string | null;
+  status: string;
+}
+
+export interface StoryGenerationResponse {
+  title: string;
+  hook: string | null;
+  theme: string | null;
+  language: StoryLanguage;
+  estimated_duration_seconds: number;
+  scenes: GeneratedScene[];
+}
+
+// ---------------------------------------------------------------------------
+// Save generated story request (matches backend schemas.StorySaveRequest)
+// ---------------------------------------------------------------------------
+
+export interface StorySaveRequest {
+  project_id: number;
+  title: string;
+  hook?: string | null;
+  theme?: string | null;
+  language: StoryLanguage;
+  status?: StoryStatus;
+  estimated_duration_seconds?: number;
+  scenes: GeneratedScene[];
+}
+
 export interface ApiErrorBody {
   detail?: string;
 }
