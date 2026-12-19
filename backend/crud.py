@@ -426,3 +426,456 @@ def save_generated_story(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to save story due to a database error",
         )
+# ---------------------------------------------------------------------------
+# Character & Environment CRUD (Milestone 05B)
+#
+# Characters and environments are project-owned visual assets. Each may have
+# multiple reference-image versions with at most one primary. The partial
+# unique index (``is_primary = 1``) is enforced immediately on flush, so a
+# primary switch must clear the previous primary and flush before the new
+# primary is set. That clear-then-set is one transaction; failure rolls back.
+# ---------------------------------------------------------------------------
+
+
+def get_character(db: Session, character_id: int) -> Optional[models.Character]:
+    """Retrieve a single character by its ID."""
+    return db.query(models.Character).filter(models.Character.id == character_id).first()
+
+
+def get_characters(
+    db: Session,
+    skip: int = 0,
+    limit: int = 100,
+    project_id: Optional[int] = None,
+    status: Optional[str] = None,
+) -> List[models.Character]:
+    """Retrieve characters with optional pagination, project, and status filters.
+
+    Results are ordered by character ID for stable pagination.
+    """
+    query = db.query(models.Character)
+    if project_id is not None:
+        query = query.filter(models.Character.project_id == project_id)
+    if status is not None:
+        query = query.filter(models.Character.status == status)
+    return query.order_by(models.Character.id).offset(skip).limit(limit).all()
+
+
+def count_characters(
+    db: Session,
+    project_id: Optional[int] = None,
+    status: Optional[str] = None,
+) -> int:
+    """Return the count of characters, optionally filtered by project and status."""
+    query = db.query(models.Character)
+    if project_id is not None:
+        query = query.filter(models.Character.project_id == project_id)
+    if status is not None:
+        query = query.filter(models.Character.status == status)
+    return query.count()
+
+
+def create_character(db: Session, character: schemas.CharacterCreate) -> models.Character:
+    """Create a new character linked to a project.
+
+    Raises IntegrityError if the parent project does not exist or a check
+    constraint is violated.
+    """
+    db_character = models.Character(
+        project_id=character.project_id,
+        name=character.name,
+        description=character.description,
+        visual_description=character.visual_description,
+        status=character.status,
+    )
+    db.add(db_character)
+    db.commit()
+    db.refresh(db_character)
+    return db_character
+
+
+def update_character(
+    db: Session,
+    character_id: int,
+    character_update: schemas.CharacterUpdate,
+) -> Optional[models.Character]:
+    """Update an existing character by ID. Only provided fields are modified.
+
+    Returns None if the character is not found.
+    """
+    db_character = get_character(db, character_id)
+    if not db_character:
+        return None
+
+    update_data = character_update.model_dump(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(db_character, field, value)
+
+    db.commit()
+    db.refresh(db_character)
+    return db_character
+
+
+def delete_character(db: Session, character_id: int) -> bool:
+    """Delete a character by ID. Returns True if deleted, False if not found.
+
+    References and story associations cascade via the relationship cascade.
+    """
+    db_character = get_character(db, character_id)
+    if not db_character:
+        return False
+
+    db.delete(db_character)
+    db.commit()
+    return True
+
+
+def get_character_reference(
+    db: Session, reference_id: int
+) -> Optional[models.CharacterReference]:
+    """Retrieve a single character reference by its ID."""
+    return (
+        db.query(models.CharacterReference)
+        .filter(models.CharacterReference.id == reference_id)
+        .first()
+    )
+
+
+def get_character_references(
+    db: Session,
+    character_id: int,
+    skip: int = 0,
+    limit: int = 100,
+) -> List[models.CharacterReference]:
+    """List a character's references ordered by version."""
+    return (
+        db.query(models.CharacterReference)
+        .filter(models.CharacterReference.character_id == character_id)
+        .order_by(models.CharacterReference.version)
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+
+
+def _clear_character_primary(db: Session, character_id: int) -> None:
+    """Clear the current primary reference for a character, if any, and flush.
+
+    Must be flushed before a different reference is marked primary so the
+    partial unique index is never violated, even briefly.
+    """
+    current = (
+        db.query(models.CharacterReference)
+        .filter(
+            models.CharacterReference.character_id == character_id,
+            models.CharacterReference.is_primary.is_(True),
+        )
+        .first()
+    )
+    if current is not None:
+        current.is_primary = False
+        db.flush()
+
+
+def create_character_reference(
+    db: Session,
+    character_id: int,
+    reference: schemas.CharacterReferenceCreate,
+) -> models.CharacterReference:
+    """Create a reference version for a character.
+
+    When ``is_primary`` is True, the previous primary is cleared and flushed
+    first, then the new row is inserted, all in one transaction.
+
+    Raises IntegrityError if the parent character is missing, the version is
+    already used, or a check constraint fails. The session is rolled back.
+    """
+    try:
+        if reference.is_primary:
+            _clear_character_primary(db, character_id)
+
+        db_reference = models.CharacterReference(
+            character_id=character_id,
+            version=reference.version,
+            file_path=reference.file_path,
+            is_primary=reference.is_primary,
+        )
+        db.add(db_reference)
+        db.commit()
+        db.refresh(db_reference)
+        return db_reference
+    except IntegrityError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def update_character_reference(
+    db: Session,
+    reference_id: int,
+    reference_update: schemas.CharacterReferenceUpdate,
+) -> Optional[models.CharacterReference]:
+    """Update a character reference. Only provided fields are modified.
+
+    Promoting a non-primary reference clears the previous primary and flushes
+    before the target is set. A reference that is already primary is left
+    unchanged. Returns None if the reference is not found. Constraint failures
+    roll the session back and re-raise IntegrityError.
+    """
+    db_reference = get_character_reference(db, reference_id)
+    if not db_reference:
+        return None
+
+    update_data = reference_update.model_dump(exclude_unset=True)
+    promoting = update_data.get("is_primary") is True and not db_reference.is_primary
+
+    try:
+        if promoting:
+            _clear_character_primary(db, db_reference.character_id)
+
+        for field, value in update_data.items():
+            setattr(db_reference, field, value)
+
+        db.commit()
+        db.refresh(db_reference)
+        return db_reference
+    except IntegrityError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def delete_character_reference(db: Session, reference_id: int) -> bool:
+    """Delete a character reference. Returns True if deleted, False if missing."""
+    db_reference = get_character_reference(db, reference_id)
+    if not db_reference:
+        return False
+
+    db.delete(db_reference)
+    db.commit()
+    return True
+
+# ---------------------------------------------------------------------------
+# Environment CRUD
+# ---------------------------------------------------------------------------
+
+
+def get_environment(db: Session, environment_id: int) -> Optional[models.Environment]:
+    """Retrieve a single environment by its ID."""
+    return (
+        db.query(models.Environment)
+        .filter(models.Environment.id == environment_id)
+        .first()
+    )
+
+
+def get_environments(
+    db: Session,
+    skip: int = 0,
+    limit: int = 100,
+    project_id: Optional[int] = None,
+    status: Optional[str] = None,
+) -> List[models.Environment]:
+    """Retrieve environments with optional pagination, project, and status filters.
+
+    Results are ordered by environment ID for stable pagination.
+    """
+    query = db.query(models.Environment)
+    if project_id is not None:
+        query = query.filter(models.Environment.project_id == project_id)
+    if status is not None:
+        query = query.filter(models.Environment.status == status)
+    return query.order_by(models.Environment.id).offset(skip).limit(limit).all()
+
+
+def count_environments(
+    db: Session,
+    project_id: Optional[int] = None,
+    status: Optional[str] = None,
+) -> int:
+    """Return the count of environments, optionally filtered by project and status."""
+    query = db.query(models.Environment)
+    if project_id is not None:
+        query = query.filter(models.Environment.project_id == project_id)
+    if status is not None:
+        query = query.filter(models.Environment.status == status)
+    return query.count()
+
+
+def create_environment(
+    db: Session, environment: schemas.EnvironmentCreate
+) -> models.Environment:
+    """Create a new environment linked to a project.
+
+    Raises IntegrityError if the parent project does not exist or a check
+    constraint is violated.
+    """
+    db_environment = models.Environment(
+        project_id=environment.project_id,
+        name=environment.name,
+        description=environment.description,
+        visual_description=environment.visual_description,
+        status=environment.status,
+    )
+    db.add(db_environment)
+    db.commit()
+    db.refresh(db_environment)
+    return db_environment
+
+
+def update_environment(
+    db: Session,
+    environment_id: int,
+    environment_update: schemas.EnvironmentUpdate,
+) -> Optional[models.Environment]:
+    """Update an existing environment by ID. Only provided fields are modified.
+
+    Returns None if the environment is not found.
+    """
+    db_environment = get_environment(db, environment_id)
+    if not db_environment:
+        return None
+
+    update_data = environment_update.model_dump(exclude_unset=True)
+    for field, value in update_data.items():
+        setattr(db_environment, field, value)
+
+    db.commit()
+    db.refresh(db_environment)
+    return db_environment
+
+
+def delete_environment(db: Session, environment_id: int) -> bool:
+    """Delete an environment by ID. Returns True if deleted, False if not found.
+
+    References and story associations cascade via the relationship cascade.
+    """
+    db_environment = get_environment(db, environment_id)
+    if not db_environment:
+        return False
+
+    db.delete(db_environment)
+    db.commit()
+    return True
+
+def get_environment_reference(
+    db: Session, reference_id: int
+) -> Optional[models.EnvironmentReference]:
+    """Retrieve a single environment reference by its ID."""
+    return (
+        db.query(models.EnvironmentReference)
+        .filter(models.EnvironmentReference.id == reference_id)
+        .first()
+    )
+
+
+def get_environment_references(
+    db: Session,
+    environment_id: int,
+    skip: int = 0,
+    limit: int = 100,
+) -> List[models.EnvironmentReference]:
+    """List an environment's references ordered by version."""
+    return (
+        db.query(models.EnvironmentReference)
+        .filter(models.EnvironmentReference.environment_id == environment_id)
+        .order_by(models.EnvironmentReference.version)
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+
+
+def _clear_environment_primary(db: Session, environment_id: int) -> None:
+    """Clear the current primary reference for an environment, if any, and flush.
+
+    See ``_clear_character_primary``.
+    """
+    current = (
+        db.query(models.EnvironmentReference)
+        .filter(
+            models.EnvironmentReference.environment_id == environment_id,
+            models.EnvironmentReference.is_primary.is_(True),
+        )
+        .first()
+    )
+    if current is not None:
+        current.is_primary = False
+        db.flush()
+
+
+def create_environment_reference(
+    db: Session,
+    environment_id: int,
+    reference: schemas.EnvironmentReferenceCreate,
+) -> models.EnvironmentReference:
+    """Create a reference version for an environment.
+
+    See ``create_character_reference`` for the primary-swap transaction.
+    """
+    try:
+        if reference.is_primary:
+            _clear_environment_primary(db, environment_id)
+
+        db_reference = models.EnvironmentReference(
+            environment_id=environment_id,
+            version=reference.version,
+            file_path=reference.file_path,
+            is_primary=reference.is_primary,
+        )
+        db.add(db_reference)
+        db.commit()
+        db.refresh(db_reference)
+        return db_reference
+    except IntegrityError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def update_environment_reference(
+    db: Session,
+    reference_id: int,
+    reference_update: schemas.EnvironmentReferenceUpdate,
+) -> Optional[models.EnvironmentReference]:
+    """Update an environment reference. See ``update_character_reference``."""
+    db_reference = get_environment_reference(db, reference_id)
+    if not db_reference:
+        return None
+
+    update_data = reference_update.model_dump(exclude_unset=True)
+    promoting = update_data.get("is_primary") is True and not db_reference.is_primary
+
+    try:
+        if promoting:
+            _clear_environment_primary(db, db_reference.environment_id)
+
+        for field, value in update_data.items():
+            setattr(db_reference, field, value)
+
+        db.commit()
+        db.refresh(db_reference)
+        return db_reference
+    except IntegrityError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def delete_environment_reference(db: Session, reference_id: int) -> bool:
+    """Delete an environment reference. Returns True if deleted, False if missing."""
+    db_reference = get_environment_reference(db, reference_id)
+    if not db_reference:
+        return False
+
+    db.delete(db_reference)
+    db.commit()
+    return True

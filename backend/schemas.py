@@ -1,8 +1,8 @@
 """Pydantic schemas for project, story, and scene validation and API contracts."""
 
 from datetime import datetime
-from typing import Optional, List
-from pydantic import BaseModel, Field
+from typing import Optional, List, Literal
+from pydantic import BaseModel, Field, field_validator
 
 
 class ProjectBase(BaseModel):
@@ -214,6 +214,268 @@ class StorySaveRequest(BaseModel):
         default=[],
         description="Scenes to save with the story",
     )
+
+
+# ---------------------------------------------------------------------------
+# Character & Visual Asset schemas (Milestone 05B)
+#
+# Characters and environments are project-owned, reusable visual assets. They
+# share an identical field shape (name, description, visual_description,
+# status) and each can have multiple reference-image versions with at most one
+# designated primary. Reference ``file_path`` values are stored as paths
+# relative to a future configured asset root; they are validated as relative,
+# traversal-free paths here and never resolved or accessed on disk (actual
+# asset storage is a future milestone).
+# ---------------------------------------------------------------------------
+
+
+def _validate_relative_file_path(value: str) -> str:
+    """Validate that ``file_path`` is a relative, traversal-free path.
+
+    Rejects empty/whitespace, absolute paths (POSIX leading ``/``), Windows
+    drive paths (e.g. ``C:``), backslashes, and any ``..`` path segment. Does
+    not touch the filesystem. Returns the stripped value on success.
+
+    Shared by the character and environment reference create/update schemas.
+    """
+    if value is None or not isinstance(value, str):
+        raise ValueError("file_path is required")
+
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("file_path must not be empty or whitespace")
+
+    # Reject backslashes anywhere (enforces a single POSIX-style separator and
+    # blocks Windows-style absolute paths like C:\\...).
+    if "\\" in stripped:
+        raise ValueError("file_path must not contain backslashes; use '/' as the separator")
+
+    # Reject Windows drive-letter roots, e.g. "C:/..." or "C:\..." (the
+    # backslash case is already caught above; this catches "C:/").
+    if len(stripped) >= 2 and stripped[1] == ":" and stripped[0].isalpha():
+        raise ValueError("file_path must be a relative path, not a Windows drive path")
+
+    # Reject POSIX absolute paths.
+    if stripped.startswith("/"):
+        raise ValueError("file_path must be a relative path, not an absolute path")
+
+    segments = stripped.split("/")
+    # Reject any traversal segment. Splitting on "/" and checking for an exact
+    # ".." segment is the robust form: it rejects "../x" and "x/../y" while
+    # permitting a legitimate directory literally named with dots only when it
+    # is the whole segment.
+    if ".." in segments:
+        raise ValueError("file_path must not contain '..' path traversal segments")
+
+    return stripped
+
+
+# Shared status type for both asset kinds: the model CHECK constraint allows
+# only 'active' | 'archived'. Using Literal surfaces a 422 before hitting the
+# database, which is friendlier than the 500 a CHECK violation would produce.
+AssetStatus = Literal["active", "archived"]
+
+
+# --- Character ------------------------------------------------------------
+
+
+class CharacterBase(BaseModel):
+    """Shared fields between character create/update/response schemas."""
+
+    name: str = Field(..., min_length=1, max_length=255, description="Character name")
+    description: Optional[str] = Field(
+        None, max_length=2000, description="Character description"
+    )
+    visual_description: Optional[str] = Field(
+        None, max_length=2000, description="Visual description for image generation"
+    )
+    status: AssetStatus = Field(
+        default="active",
+        description="Asset lifecycle status: active | archived",
+    )
+
+
+class CharacterCreate(CharacterBase):
+    """Schema for creating a new character linked to a project."""
+
+    project_id: int = Field(..., description="ID of the parent project")
+
+
+class CharacterUpdate(BaseModel):
+    """Schema for updating an existing character. All fields are optional."""
+
+    name: Optional[str] = Field(None, min_length=1, max_length=255)
+    description: Optional[str] = Field(None, max_length=2000)
+    visual_description: Optional[str] = Field(None, max_length=2000)
+    status: Optional[AssetStatus] = Field(
+        None, description="active | archived"
+    )
+
+
+class CharacterReferenceResponse(BaseModel):
+    """Schema returned to the client for a single character reference image."""
+
+    id: int
+    version: int
+    file_path: str
+    is_primary: bool
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class CharacterResponse(CharacterBase):
+    """Schema returned to the client for a single character, including its
+    reference images ordered by version."""
+
+    id: int
+    project_id: int
+    references: List[CharacterReferenceResponse] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class CharacterListResponse(BaseModel):
+    """Schema for paginated character listing."""
+
+    characters: List[CharacterResponse]
+    total: int
+
+
+class CharacterReferenceCreate(BaseModel):
+    """Schema for creating a new reference image version for a character.
+
+    ``version`` must be a positive integer (>= 1) and unique per character
+    (enforced at the DB layer). ``file_path`` is a relative, traversal-free
+    path under a future configured asset root; it is validated here and never
+    resolved on disk.
+    """
+
+    version: int = Field(..., ge=1, description="Positive integer version (>= 1)")
+    file_path: str = Field(..., min_length=1, description="Relative path to the reference image")
+    is_primary: bool = Field(default=False, description="Whether this is the primary reference")
+
+    @field_validator("file_path")
+    @classmethod
+    def _validate_file_path(cls, v: str) -> str:
+        return _validate_relative_file_path(v)
+
+
+class CharacterReferenceUpdate(BaseModel):
+    """Schema for updating an existing character reference. All fields are
+    optional. Setting ``is_primary`` to True is handled transactionally by the
+    CRUD layer to preserve the at-most-one-primary invariant."""
+
+    file_path: Optional[str] = Field(None, min_length=1)
+    is_primary: Optional[bool] = None
+
+    @field_validator("file_path")
+    @classmethod
+    def _validate_file_path(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        return _validate_relative_file_path(v)
+
+
+# --- Environment ----------------------------------------------------------
+
+
+class EnvironmentBase(BaseModel):
+    """Shared fields between environment create/update/response schemas."""
+
+    name: str = Field(..., min_length=1, max_length=255, description="Environment name")
+    description: Optional[str] = Field(
+        None, max_length=2000, description="Environment description"
+    )
+    visual_description: Optional[str] = Field(
+        None, max_length=2000, description="Visual description for image generation"
+    )
+    status: AssetStatus = Field(
+        default="active",
+        description="Asset lifecycle status: active | archived",
+    )
+
+
+class EnvironmentCreate(EnvironmentBase):
+    """Schema for creating a new environment linked to a project."""
+
+    project_id: int = Field(..., description="ID of the parent project")
+
+
+class EnvironmentUpdate(BaseModel):
+    """Schema for updating an existing environment. All fields are optional."""
+
+    name: Optional[str] = Field(None, min_length=1, max_length=255)
+    description: Optional[str] = Field(None, max_length=2000)
+    visual_description: Optional[str] = Field(None, max_length=2000)
+    status: Optional[AssetStatus] = Field(
+        None, description="active | archived"
+    )
+
+
+class EnvironmentReferenceResponse(BaseModel):
+    """Schema returned to the client for a single environment reference image."""
+
+    id: int
+    version: int
+    file_path: str
+    is_primary: bool
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class EnvironmentResponse(EnvironmentBase):
+    """Schema returned to the client for a single environment, including its
+    reference images ordered by version."""
+
+    id: int
+    project_id: int
+    references: List[EnvironmentReferenceResponse] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class EnvironmentListResponse(BaseModel):
+    """Schema for paginated environment listing."""
+
+    environments: List[EnvironmentResponse]
+    total: int
+
+
+class EnvironmentReferenceCreate(BaseModel):
+    """Schema for creating a new reference image version for an environment
+    (see CharacterReferenceCreate)."""
+
+    version: int = Field(..., ge=1, description="Positive integer version (>= 1)")
+    file_path: str = Field(..., min_length=1, description="Relative path to the reference image")
+    is_primary: bool = Field(default=False, description="Whether this is the primary reference")
+
+    @field_validator("file_path")
+    @classmethod
+    def _validate_file_path(cls, v: str) -> str:
+        return _validate_relative_file_path(v)
+
+
+class EnvironmentReferenceUpdate(BaseModel):
+    """Schema for updating an existing environment reference. All fields are
+    optional (see CharacterReferenceUpdate)."""
+
+    file_path: Optional[str] = Field(None, min_length=1)
+    is_primary: Optional[bool] = None
+
+    @field_validator("file_path")
+    @classmethod
+    def _validate_file_path(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        return _validate_relative_file_path(v)
 
 
 # Resolve forward reference for StoryResponse.scenes

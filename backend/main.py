@@ -595,3 +595,519 @@ def reorder_scenes_endpoint(
             status_code=status.HTTP_409_CONFLICT,
             detail="Scene reorder failed due to a constraint violation",
         )
+
+
+
+# ---------------------------------------------------------------------------
+# Character Management Endpoints (under /api/characters)
+# ---------------------------------------------------------------------------
+
+
+@app.post(
+    "/api/characters",
+    response_model=schemas.CharacterResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a new character",
+)
+def create_character_endpoint(
+    character: schemas.CharacterCreate,
+    db: Session = Depends(database.get_db),
+):
+    """Create a new character linked to a project.
+
+    - **project_id**: ID of the parent project (must exist, else 409)
+    - **name**: Character name (1-255 characters)
+    - **description**: Optional character description
+    - **visual_description**: Optional visual description for image generation
+    - **status**: active | archived (default: active)
+    """
+    try:
+        return crud.create_character(db=db, character=character)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Parent project not found or character could not be created",
+        )
+
+
+@app.get(
+    "/api/characters",
+    response_model=schemas.CharacterListResponse,
+    summary="List characters",
+)
+def list_characters_endpoint(
+    skip: int = 0,
+    limit: int = 100,
+    project_id: Optional[int] = None,
+    status_filter: Optional[str] = None,
+    db: Session = Depends(database.get_db),
+):
+    """Retrieve a paginated list of characters.
+
+    - **skip**: Number of records to skip (default: 0)
+    - **limit**: Maximum number of records to return (default: 100, max: 1000)
+    - **project_id**: Optional filter by parent project ID
+    - **status**: Optional filter by asset status (active | archived)
+    """
+    if limit > 1000:
+        limit = 1000
+    characters = crud.get_characters(
+        db=db, skip=skip, limit=limit, project_id=project_id, status=status_filter
+    )
+    total = crud.count_characters(db=db, project_id=project_id, status=status_filter)
+    return {"characters": characters, "total": total}
+
+
+@app.get(
+    "/api/characters/{character_id}",
+    response_model=schemas.CharacterResponse,
+    summary="Get a character by ID",
+)
+def get_character_endpoint(
+    character_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Retrieve a single character by its ID, including its references."""
+    db_character = crud.get_character(db=db, character_id=character_id)
+    if not db_character:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Character with id {character_id} not found",
+        )
+    return db_character
+
+
+@app.put(
+    "/api/characters/{character_id}",
+    response_model=schemas.CharacterResponse,
+    summary="Update a character by ID",
+)
+def update_character_endpoint(
+    character_id: int,
+    character_update: schemas.CharacterUpdate,
+    db: Session = Depends(database.get_db),
+):
+    """Update an existing character. Only provided fields are modified."""
+    try:
+        db_character = crud.update_character(
+            db=db, character_id=character_id, character_update=character_update
+        )
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Character could not be updated due to a constraint violation",
+        )
+    if not db_character:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Character with id {character_id} not found",
+        )
+    return db_character
+
+
+@app.delete(
+    "/api/characters/{character_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a character by ID",
+)
+def delete_character_endpoint(
+    character_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Delete a character by its ID. References cascade-delete."""
+    try:
+        success = crud.delete_character(db=db, character_id=character_id)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Character could not be deleted due to a constraint violation",
+        )
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Character with id {character_id} not found",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Character Reference Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.post(
+    "/api/characters/{character_id}/references",
+    response_model=schemas.CharacterReferenceResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a character reference",
+)
+def create_character_reference_endpoint(
+    character_id: int,
+    reference: schemas.CharacterReferenceCreate,
+    db: Session = Depends(database.get_db),
+):
+    """Create a reference image version for a character.
+
+    - **character_id**: ID of the parent character (must exist)
+    - **version**: Positive integer version (>= 1, unique per character)
+    - **file_path**: Relative path to the reference image
+    - **is_primary**: Whether this is the primary reference (default: False)
+    """
+    parent = crud.get_character(db=db, character_id=character_id)
+    if not parent:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Parent character with id {character_id} not found",
+        )
+    try:
+        return crud.create_character_reference(
+            db=db, character_id=character_id, reference=reference
+        )
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Reference could not be created due to a constraint violation (version may already exist)",
+        )
+
+
+@app.get(
+    "/api/characters/{character_id}/references",
+    response_model=List[schemas.CharacterReferenceResponse],
+    summary="List character references",
+)
+def list_character_references_endpoint(
+    character_id: int,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(database.get_db),
+):
+    """Retrieve a paginated list of a character's references ordered by version."""
+    parent = crud.get_character(db=db, character_id=character_id)
+    if not parent:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Parent character with id {character_id} not found",
+        )
+    if limit > 1000:
+        limit = 1000
+    return crud.get_character_references(
+        db=db, character_id=character_id, skip=skip, limit=limit
+    )
+
+
+@app.put(
+    "/api/character-references/{reference_id}",
+    response_model=schemas.CharacterReferenceResponse,
+    summary="Update a character reference",
+)
+def update_character_reference_endpoint(
+    reference_id: int,
+    reference_update: schemas.CharacterReferenceUpdate,
+    db: Session = Depends(database.get_db),
+):
+    """Update a character reference. Only provided fields are modified."""
+    try:
+        db_reference = crud.update_character_reference(
+            db=db, reference_id=reference_id, reference_update=reference_update
+        )
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Reference could not be updated due to a constraint violation",
+        )
+    if not db_reference:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Character reference with id {reference_id} not found",
+        )
+    return db_reference
+
+
+@app.delete(
+    "/api/character-references/{reference_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a character reference",
+)
+def delete_character_reference_endpoint(
+    reference_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Delete a character reference by its ID."""
+    try:
+        success = crud.delete_character_reference(db=db, reference_id=reference_id)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Reference could not be deleted due to a constraint violation",
+        )
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Character reference with id {reference_id} not found",
+        )
+    return None
+
+
+
+# ---------------------------------------------------------------------------
+# Environment Management Endpoints (under /api/environments)
+# ---------------------------------------------------------------------------
+
+
+@app.post(
+    "/api/environments",
+    response_model=schemas.EnvironmentResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a new environment",
+)
+def create_environment_endpoint(
+    environment: schemas.EnvironmentCreate,
+    db: Session = Depends(database.get_db),
+):
+    """Create a new environment linked to a project.
+
+    - **project_id**: ID of the parent project (must exist, else 409)
+    - **name**: Environment name (1-255 characters)
+    - **description**: Optional environment description
+    - **visual_description**: Optional visual description for image generation
+    - **status**: active | archived (default: active)
+    """
+    try:
+        return crud.create_environment(db=db, environment=environment)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Parent project not found or environment could not be created",
+        )
+
+
+@app.get(
+    "/api/environments",
+    response_model=schemas.EnvironmentListResponse,
+    summary="List environments",
+)
+def list_environments_endpoint(
+    skip: int = 0,
+    limit: int = 100,
+    project_id: Optional[int] = None,
+    status_filter: Optional[str] = None,
+    db: Session = Depends(database.get_db),
+):
+    """Retrieve a paginated list of environments.
+
+    - **skip**: Number of records to skip (default: 0)
+    - **limit**: Maximum number of records to return (default: 100, max: 1000)
+    - **project_id**: Optional filter by parent project ID
+    - **status**: Optional filter by asset status (active | archived)
+    """
+    if limit > 1000:
+        limit = 1000
+    environments = crud.get_environments(
+        db=db, skip=skip, limit=limit, project_id=project_id, status=status_filter
+    )
+    total = crud.count_environments(db=db, project_id=project_id, status=status_filter)
+    return {"environments": environments, "total": total}
+
+
+@app.get(
+    "/api/environments/{environment_id}",
+    response_model=schemas.EnvironmentResponse,
+    summary="Get an environment by ID",
+)
+def get_environment_endpoint(
+    environment_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Retrieve a single environment by its ID, including its references."""
+    db_environment = crud.get_environment(db=db, environment_id=environment_id)
+    if not db_environment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Environment with id {environment_id} not found",
+        )
+    return db_environment
+
+
+@app.put(
+    "/api/environments/{environment_id}",
+    response_model=schemas.EnvironmentResponse,
+    summary="Update an environment by ID",
+)
+def update_environment_endpoint(
+    environment_id: int,
+    environment_update: schemas.EnvironmentUpdate,
+    db: Session = Depends(database.get_db),
+):
+    """Update an existing environment. Only provided fields are modified."""
+    try:
+        db_environment = crud.update_environment(
+            db=db,
+            environment_id=environment_id,
+            environment_update=environment_update,
+        )
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Environment could not be updated due to a constraint violation",
+        )
+    if not db_environment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Environment with id {environment_id} not found",
+        )
+    return db_environment
+
+
+@app.delete(
+    "/api/environments/{environment_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete an environment by ID",
+)
+def delete_environment_endpoint(
+    environment_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Delete an environment by its ID. References cascade-delete."""
+    try:
+        success = crud.delete_environment(db=db, environment_id=environment_id)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Environment could not be deleted due to a constraint violation",
+        )
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Environment with id {environment_id} not found",
+        )
+    return None
+
+
+
+# ---------------------------------------------------------------------------
+# Environment Reference Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.post(
+    "/api/environments/{environment_id}/references",
+    response_model=schemas.EnvironmentReferenceResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create an environment reference",
+)
+def create_environment_reference_endpoint(
+    environment_id: int,
+    reference: schemas.EnvironmentReferenceCreate,
+    db: Session = Depends(database.get_db),
+):
+    """Create a reference image version for an environment.
+
+    - **environment_id**: ID of the parent environment (must exist)
+    - **version**: Positive integer version (>= 1, unique per environment)
+    - **file_path**: Relative path to the reference image
+    - **is_primary**: Whether this is the primary reference (default: False)
+    """
+    parent = crud.get_environment(db=db, environment_id=environment_id)
+    if not parent:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Parent environment with id {environment_id} not found",
+        )
+    try:
+        return crud.create_environment_reference(
+            db=db, environment_id=environment_id, reference=reference
+        )
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Reference could not be created due to a constraint violation (version may already exist)",
+        )
+
+
+@app.get(
+    "/api/environments/{environment_id}/references",
+    response_model=List[schemas.EnvironmentReferenceResponse],
+    summary="List environment references",
+)
+def list_environment_references_endpoint(
+    environment_id: int,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(database.get_db),
+):
+    """Retrieve a paginated list of an environment's references ordered by version."""
+    parent = crud.get_environment(db=db, environment_id=environment_id)
+    if not parent:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Parent environment with id {environment_id} not found",
+        )
+    if limit > 1000:
+        limit = 1000
+    return crud.get_environment_references(
+        db=db, environment_id=environment_id, skip=skip, limit=limit
+    )
+
+
+@app.put(
+    "/api/environment-references/{reference_id}",
+    response_model=schemas.EnvironmentReferenceResponse,
+    summary="Update an environment reference",
+)
+def update_environment_reference_endpoint(
+    reference_id: int,
+    reference_update: schemas.EnvironmentReferenceUpdate,
+    db: Session = Depends(database.get_db),
+):
+    """Update an environment reference. Only provided fields are modified."""
+    try:
+        db_reference = crud.update_environment_reference(
+            db=db, reference_id=reference_id, reference_update=reference_update
+        )
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Reference could not be updated due to a constraint violation",
+        )
+    if not db_reference:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Environment reference with id {reference_id} not found",
+        )
+    return db_reference
+
+
+@app.delete(
+    "/api/environment-references/{reference_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete an environment reference",
+)
+def delete_environment_reference_endpoint(
+    reference_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Delete an environment reference by its ID."""
+    try:
+        success = crud.delete_environment_reference(db=db, reference_id=reference_id)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Reference could not be deleted due to a constraint violation",
+        )
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Environment reference with id {reference_id} not found",
+        )
+    return None
