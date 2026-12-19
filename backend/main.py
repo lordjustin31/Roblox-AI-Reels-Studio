@@ -833,6 +833,58 @@ def _store_reference_image(
         raise
 
 
+def _delete_reference_with_file(db: Session, reference) -> None:
+    """Delete a reference's stored file, then its database row.
+
+    Deletion order: file first, then DB row.
+
+    Rationale: if the DB delete fails after the file is gone, the row points at
+    a missing file — the file-serving endpoint already returns 404 for missing
+    files, and a retried DELETE succeeds because ``delete_file`` returns False
+    for an absent file. The reverse order (DB first, file second) would leave
+    permanently orphaned files on filesystem failure, which nothing cleans up.
+
+    Limitations: SQLite and the filesystem are not one atomic transaction. A
+    crash between the two steps can leave a row pointing at a missing file
+    (self-heals on retry) — never an orphaned file with no row.
+
+    Unsafe stored paths (absolute, traversal, escaping the storage root) are
+    never followed: file deletion is skipped and only the DB row is removed.
+    Missing physical files do not block record deletion.
+    """
+    file_path = getattr(reference, "file_path", None)
+    if file_path:
+        try:
+            resolved = storage.resolve_relative_path(file_path)
+        except storage.InvalidAssetPathError:
+            # Stored path is unsafe; never delete outside the storage root.
+            # Still remove the DB row so the unsafe path cannot be served.
+            resolved = None
+        # resolve_relative_path() already resolves symlinks and enforces
+        # containment inside the storage root, so `resolved` cannot point
+        # outside it. is_file() excludes directories (never recursive delete).
+        if resolved is not None and resolved.is_file():
+            try:
+                storage.delete_file(file_path)
+            except OSError as exc:
+                # Filesystem failure: keep the DB row so the record still
+                # points at the (still-present) file and the client can retry.
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Reference file could not be deleted; record was preserved",
+                ) from exc
+    crud_delete = (
+        crud.delete_character_reference
+        if isinstance(reference, models.CharacterReference)
+        else crud.delete_environment_reference
+    )
+    if not crud_delete(db=db, reference_id=reference.id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Reference not found",
+        )
+
+
 @app.post(
     "/api/characters/{character_id}/references",
     response_model=schemas.CharacterReferenceResponse,
@@ -981,19 +1033,25 @@ def delete_character_reference_endpoint(
     reference_id: int,
     db: Session = Depends(database.get_db),
 ):
-    """Delete a character reference by its ID."""
+    """Delete a character reference and its stored image file.
+
+    Returns 404 when the record does not exist. The physical file is removed
+    only when its stored path resolves safely inside the asset storage root;
+    unsafe paths and missing files never block record deletion.
+    """
+    db_reference = crud.get_character_reference(db=db, reference_id=reference_id)
+    if not db_reference:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Character reference with id {reference_id} not found",
+        )
     try:
-        success = crud.delete_character_reference(db=db, reference_id=reference_id)
+        _delete_reference_with_file(db=db, reference=db_reference)
     except IntegrityError:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Reference could not be deleted due to a constraint violation",
-        )
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Character reference with id {reference_id} not found",
         )
     return None
 
@@ -1333,19 +1391,25 @@ def delete_environment_reference_endpoint(
     reference_id: int,
     db: Session = Depends(database.get_db),
 ):
-    """Delete an environment reference by its ID."""
+    """Delete an environment reference and its stored image file.
+
+    Returns 404 when the record does not exist. The physical file is removed
+    only when its stored path resolves safely inside the asset storage root;
+    unsafe paths and missing files never block record deletion.
+    """
+    db_reference = crud.get_environment_reference(db=db, reference_id=reference_id)
+    if not db_reference:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Environment reference with id {reference_id} not found",
+        )
     try:
-        success = crud.delete_environment_reference(db=db, reference_id=reference_id)
+        _delete_reference_with_file(db=db, reference=db_reference)
     except IntegrityError:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Reference could not be deleted due to a constraint violation",
-        )
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Environment reference with id {reference_id} not found",
         )
     return None
 
