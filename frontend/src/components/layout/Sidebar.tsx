@@ -8,6 +8,7 @@ import {
   VideoIcon,
   VoiceIcon,
   AssetsIcon,
+  StoriesIcon,
   SettingsIcon,
 } from './Icons';
 import './Sidebar.css';
@@ -21,6 +22,7 @@ const NAV_ITEMS: NavigationItem[] = [
   { id: 'video', label: 'AI Video Generation', href: '/video', icon: <VideoIcon /> },
   { id: 'voice', label: 'Voice Studio', href: '/voice', icon: <VoiceIcon /> },
   { id: 'assets', label: 'Asset Library', href: '/assets', icon: <AssetsIcon /> },
+  { id: 'stories', label: 'Saved Stories', href: '/stories', icon: <StoriesIcon /> },
   { id: 'settings', label: 'Settings', href: '/settings', icon: <SettingsIcon /> },
 ];
 

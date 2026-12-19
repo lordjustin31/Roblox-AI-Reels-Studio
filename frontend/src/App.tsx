@@ -3,6 +3,8 @@ import { Sidebar } from '@/components/layout/Sidebar';
 import { Dashboard } from '@/pages/Dashboard';
 import { Projects } from '@/pages/Projects';
 import { Story } from '@/pages/Story';
+import { StoryDetail } from '@/pages/StoryDetail';
+import { Stories } from '@/pages/Stories';
 import { Characters } from '@/pages/Characters';
 import { Storyboard } from '@/pages/Storyboard';
 import { Video } from '@/pages/Video';
@@ -16,6 +18,7 @@ const PAGE_ROUTES: Record<string, () => React.ReactNode> = {
   '/dashboard': Dashboard,
   '/projects': Projects,
   '/story': Story,
+  '/stories': Stories,
   '/characters': Characters,
   '/storyboard': Storyboard,
   '/video': Video,
@@ -28,6 +31,7 @@ const NAV_ID_TO_PATH: Record<string, string> = {
   dashboard: '/dashboard',
   projects: '/projects',
   story: '/story',
+  stories: '/stories',
   characters: '/characters',
   storyboard: '/storyboard',
   video: '/video',
@@ -45,10 +49,17 @@ export function App() {
   const [activeItem, setActiveItem] = useState('dashboard');
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const [storyId, setStoryId] = useState<number | null>(null);
 
   useEffect(() => {
     const handleHashChange = () => {
       const path = getPathFromHash();
+      const storyMatch = path.match(/^\/stories\/(\d+)$/);
+      if (storyMatch) {
+        setStoryId(Number(storyMatch[1]));
+        return;
+      }
+      setStoryId(null);
       const navId = Object.entries(NAV_ID_TO_PATH).find(
         ([, p]) => p === path
       )?.[0];
@@ -89,7 +100,11 @@ export function App() {
         isOpen={isSidebarOpen}
       />
       <div className="app-main">
-        <PageComponent />
+        {storyId !== null ? (
+          <StoryDetail storyId={storyId} />
+        ) : (
+          <PageComponent />
+        )}
       </div>
 
       {isSidebarOpen && <div className="sidebar-overlay" onClick={() => setIsSidebarOpen(false)} />}
