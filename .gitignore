@@ -254,3 +254,6 @@ pid.*
 backend/*.db
 backend/*.db-wal
 backend/*.db-shm
+
+# Uploaded/generated reference image binaries (Milestone 05C)
+backend/uploads/

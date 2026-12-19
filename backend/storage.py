@@ -1,0 +1,225 @@
+"""Local-disk asset storage foundation for Milestone 05C.
+
+Responsibilities in this task:
+- Build safe, project/asset-type/asset-id isolated relative paths.
+- Validate image bytes using Pillow (real content, not just extension/MIME).
+- Write bytes via temporary files and atomic, no-overwrite moves.
+- Resolve stored relative paths only inside the configured storage root.
+- Delete files conservatively by verified relative path.
+
+No upload/serving endpoints are implemented here. This module is deliberately
+independent of FastAPI, SQLAlchemy, and the database so it can be tested in
+isolation.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import tempfile
+import uuid
+import warnings
+from pathlib import Path
+from typing import Tuple
+
+from PIL import Image, UnidentifiedImageError
+
+from config import settings
+
+# Asset types accepted by the storage layer. Keep this small and explicit.
+ASSET_CHARACTER = "character"
+ASSET_ENVIRONMENT = "environment"
+ASSET_TYPES = frozenset({ASSET_CHARACTER, ASSET_ENVIRONMENT})
+
+# Map actual detected image format -> canonical extension and MIME type.
+_FORMAT_TO_EXT = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
+_EXT_TO_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+
+# Extensions accepted from clients; .jpeg is normalized to .jpg internally.
+_ACCEPTED_UPLOAD_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
+# Maximum decoded pixels allowed for a single image. Guards against
+# decompression bombs while staying well below Pillow's default warning
+# threshold for legitimate reference images.
+_MAX_IMAGE_PIXELS = 40_000_000  # e.g. 8000x5000
+
+
+class StorageError(Exception):
+    """Base class for safe, user-facing storage failures."""
+
+
+class InvalidAssetPathError(StorageError):
+    """Raised when a path is unsafe or escapes the storage root."""
+
+
+class InvalidImageError(StorageError):
+    """Raised when bytes are not a supported image or exceed limits."""
+
+
+class FileAlreadyExistsError(StorageError):
+    """Raised when a destination reference file already exists."""
+
+
+def _validate_positive_int(value: int, name: str) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise InvalidAssetPathError(f"{name} must be a positive integer")
+
+
+def build_relative_path(
+    project_id: int,
+    asset_type: str,
+    asset_id: int,
+    version: int,
+    extension: str,
+) -> str:
+    """Return a POSIX-style relative path for one reference image version.
+
+    Layout: ``project_{id}/{type}s/{type}_{id}/v{version}_{uuid}{ext}``.
+    The random suffix prevents overwrites and makes guessing paths impractical.
+    """
+    _validate_positive_int(project_id, "project_id")
+    _validate_positive_int(asset_id, "asset_id")
+    _validate_positive_int(version, "version")
+    if asset_type not in ASSET_TYPES:
+        raise InvalidAssetPathError(f"Unsupported asset_type: {asset_type!r}")
+    ext = extension.lower()
+    if ext == ".jpeg":
+        ext = ".jpg"  # canonicalize; .jpeg and .jpg are the same format
+    if ext not in _EXT_TO_MIME:
+        raise InvalidImageError(f"Unsupported image extension: {extension!r}")
+    unique = uuid.uuid4().hex[:12]
+    return (
+        f"project_{project_id}/{asset_type}s/{asset_type}_{asset_id}/"
+        f"v{version}_{unique}{ext}"
+    )
+
+
+def resolve_relative_path(relative_path: str) -> Path:
+    """Resolve a stored relative path and enforce root containment."""
+    if not isinstance(relative_path, str) or not relative_path.strip():
+        raise InvalidAssetPathError("file_path is required")
+    if "\x00" in relative_path:
+        raise InvalidAssetPathError("file_path contains a NUL byte")
+    if "\\" in relative_path:
+        raise InvalidAssetPathError("file_path must use forward slashes")
+    if os.path.isabs(relative_path) or relative_path.startswith("/"):
+        raise InvalidAssetPathError("file_path must be relative")
+
+    parts = relative_path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise InvalidAssetPathError("file_path contains unsafe path segments")
+
+    root = settings.asset_storage_root.resolve()
+    resolved = (root / Path(*parts)).resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise InvalidAssetPathError("file_path escapes asset storage root") from exc
+    return resolved
+
+
+def validate_image_bytes(data: bytes) -> Tuple[str, str]:
+    """Verify ``data`` is a supported image; return ``(extension, mime_type)``.
+
+    Uses Pillow ``verify`` plus a full ``load`` to reject truncated/malformed
+    images. Enforces ``settings.max_upload_bytes`` server-side.
+    """
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise InvalidImageError("Uploaded file is empty")
+    if len(data) > settings.max_upload_bytes:
+        raise InvalidImageError("Uploaded file exceeds the maximum allowed size")
+
+    try:
+        with warnings.catch_warnings():
+            # Turn Pillow's decompression-bomb warning into an error so we can
+            # convert it into InvalidImageError rather than logging/500ing.
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data)) as image:
+                detected_format = image.format
+                if detected_format not in _FORMAT_TO_EXT:
+                    raise InvalidImageError(f"Unsupported image format: {detected_format!r}")
+                width, height = image.size
+                if width * height > _MAX_IMAGE_PIXELS:
+                    raise InvalidImageError("Image dimensions exceed the safe pixel limit")
+                image.verify()
+            with Image.open(io.BytesIO(data)) as image:
+                image.load()
+    except InvalidImageError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise InvalidImageError("Image exceeds the safe pixel limit") from exc
+    except Image.DecompressionBombWarning as exc:
+        raise InvalidImageError("Image exceeds the safe pixel limit") from exc
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise InvalidImageError("Uploaded file is not a valid image") from exc
+
+    ext = _FORMAT_TO_EXT[detected_format]
+    return ext, _EXT_TO_MIME[ext]
+
+def save_image(data: bytes, relative_path: str) -> str:
+    """Atomically write validated ``data`` to ``relative_path`` without overwrite.
+
+    Returns the stored relative path. A temporary file is created in the same
+    directory, then hard-linked with ``os.link`` — which is atomic and fails
+    if the destination exists — and the temp is removed. There is intentionally
+    no ``os.rename`` fallback: rename can silently overwrite on POSIX and has a
+    check-then-act race on Windows. If hard links are unsupported, we fail
+    closed with a clear error rather than risk overwriting an existing file.
+    """
+    ext, _ = validate_image_bytes(data)
+    expected_ext = Path(relative_path).suffix.lower()
+    if expected_ext == ".jpeg":
+        expected_ext = ".jpg"
+    if expected_ext != ext:
+        raise InvalidImageError(
+            f"File extension {expected_ext!r} does not match detected image type {ext!r}"
+        )
+
+    destination = resolve_relative_path(relative_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        raise FileAlreadyExistsError(f"Reference file already exists: {relative_path}")
+
+    fd, temp_name = tempfile.mkstemp(
+        prefix=".tmp_", suffix=ext, dir=str(destination.parent)
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temp_name, destination)
+        except FileExistsError:
+            raise
+        except (AttributeError, NotImplementedError):
+            # os.link itself is unavailable on this platform.
+            raise StorageError(
+                "Atomic no-overwrite writes are not supported on this filesystem"
+            )
+        except OSError as exc:
+            # Hard links unsupported (e.g. some network/FAT filesystems) or
+            # another I/O error. Fail closed rather than risk overwrite.
+            raise StorageError(
+                f"Could not atomically store reference file: {exc}"
+            ) from exc
+    except FileExistsError as exc:
+        raise FileAlreadyExistsError(
+            f"Reference file already exists: {relative_path}"
+        ) from exc
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+    return relative_path
+
+
+def delete_file(relative_path: str) -> bool:
+    """Delete a file by verified relative path. Returns True if it existed."""
+    path = resolve_relative_path(relative_path)
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False

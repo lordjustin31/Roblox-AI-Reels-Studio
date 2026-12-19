@@ -1,12 +1,14 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from typing import Optional, List
+import io
+import logging
 
 try:
-    from . import models, schemas, crud, database
+    from . import models, schemas, crud, database, storage, config
     from .ai import (
         init_ai_client,
         shutdown_ai_client,
@@ -19,7 +21,7 @@ try:
         generate_story,
     )
 except ImportError:
-    import models, schemas, crud, database
+    import models, schemas, crud, database, storage, config
     from ai import (
         init_ai_client,
         shutdown_ai_client,
@@ -736,6 +738,100 @@ def delete_character_endpoint(
 # Character Reference Endpoints
 # ---------------------------------------------------------------------------
 
+_CHUNK_SIZE = 64 * 1024
+
+
+async def _read_upload_with_limit(upload: UploadFile) -> bytes:
+    """Read an UploadFile in chunks, enforcing ``max_upload_bytes``."""
+    max_bytes = config.settings.max_upload_bytes
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(_CHUNK_SIZE)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Uploaded file exceeds the maximum allowed size of {max_bytes} bytes",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _next_reference_version(db: Session, model, parent_id: int) -> int:
+    """Return the next positive version for an asset's references (server-side)."""
+    parent_column = (
+        model.character_id if model is models.CharacterReference else model.environment_id
+    )
+    max_version = (
+        db.query(model.version)
+        .filter(parent_column == parent_id)
+        .order_by(model.version.desc())
+        .first()
+    )
+    return (max_version[0] if max_version else 0) + 1
+
+
+def _store_reference_image(
+    *,
+    db: Session,
+    project_id: int,
+    asset_type: str,
+    asset_id: int,
+    file_bytes: bytes,
+):
+    """Validate, store, and record an uploaded reference image.
+
+    On any failure after the file is written, rolls back and deletes only the
+    exact file created by this request.
+    """
+    ext, _mime = storage.validate_image_bytes(file_bytes)
+    if asset_type == storage.ASSET_CHARACTER:
+        model = models.CharacterReference
+    else:
+        model = models.EnvironmentReference
+    version = _next_reference_version(db, model, asset_id)
+    relative_path = storage.build_relative_path(
+        project_id=project_id,
+        asset_type=asset_type,
+        asset_id=asset_id,
+        version=version,
+        extension=ext,
+    )
+    storage.save_image(file_bytes, relative_path)
+
+    try:
+        if asset_type == storage.ASSET_CHARACTER:
+            reference = crud.create_character_reference(
+                db=db,
+                character_id=asset_id,
+                reference=schemas.CharacterReferenceCreate(
+                    version=version, file_path=relative_path, is_primary=False
+                ),
+            )
+        else:
+            reference = crud.create_environment_reference(
+                db=db,
+                environment_id=asset_id,
+                reference=schemas.EnvironmentReferenceCreate(
+                    version=version, file_path=relative_path, is_primary=False
+                ),
+            )
+        return reference
+    except Exception:
+        db.rollback()
+        try:
+            storage.delete_file(relative_path)
+        except Exception as cleanup_exc:  # pragma: no cover - best effort
+            logging.getLogger(__name__).warning(
+                "Failed to clean up orphaned reference file %s: %s",
+                relative_path,
+                cleanup_exc,
+            )
+        raise
+
 
 @app.post(
     "/api/characters/{character_id}/references",
@@ -770,6 +866,55 @@ def create_character_reference_endpoint(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Reference could not be created due to a constraint violation (version may already exist)",
+        )
+
+
+@app.post(
+    "/api/characters/{character_id}/references/upload",
+    response_model=schemas.CharacterReferenceResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload a character reference image",
+)
+async def upload_character_reference_endpoint(
+    character_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(database.get_db),
+):
+    """Upload a reference image for a character (multipart/form-data).
+
+    The server assigns the next version; clients cannot supply file paths or
+    versions. Only PNG/JPEG/WebP images up to ``max_upload_bytes`` are accepted.
+    """
+    parent = crud.get_character(db=db, character_id=character_id)
+    if not parent:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Parent character with id {character_id} not found",
+        )
+    file_bytes = await _read_upload_with_limit(file)
+    try:
+        return _store_reference_image(
+            db=db,
+            project_id=parent.project_id,
+            asset_type=storage.ASSET_CHARACTER,
+            asset_id=character_id,
+            file_bytes=file_bytes,
+        )
+    except storage.InvalidImageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except storage.StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Reference could not be created due to a version conflict",
         )
 
 
@@ -1030,6 +1175,55 @@ def create_environment_reference_endpoint(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Reference could not be created due to a constraint violation (version may already exist)",
+        )
+
+
+@app.post(
+    "/api/environments/{environment_id}/references/upload",
+    response_model=schemas.EnvironmentReferenceResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload an environment reference image",
+)
+async def upload_environment_reference_endpoint(
+    environment_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(database.get_db),
+):
+    """Upload a reference image for an environment (multipart/form-data).
+
+    The server assigns the next version; clients cannot supply file paths or
+    versions. Only PNG/JPEG/WebP images up to ``max_upload_bytes`` are accepted.
+    """
+    parent = crud.get_environment(db=db, environment_id=environment_id)
+    if not parent:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Parent environment with id {environment_id} not found",
+        )
+    file_bytes = await _read_upload_with_limit(file)
+    try:
+        return _store_reference_image(
+            db=db,
+            project_id=parent.project_id,
+            asset_type=storage.ASSET_ENVIRONMENT,
+            asset_id=environment_id,
+            file_bytes=file_bytes,
+        )
+    except storage.InvalidImageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except storage.StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Reference could not be created due to a version conflict",
         )
 
 
