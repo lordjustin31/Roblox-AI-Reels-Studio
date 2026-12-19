@@ -33,8 +33,10 @@ async def lifespan(app: FastAPI):
     await shutdown_ai_client()
 
 
-# Create database tables on startup
-models.Base.metadata.create_all(bind=database.engine)
+# Initialize database tables and indexes on startup.
+# Uses init_db() so the composite-key index for association tables is created
+# idempotently even on a pre-existing stories table.
+database.init_db()
 
 app = FastAPI(
     title="Roblox AI Reels Studio",

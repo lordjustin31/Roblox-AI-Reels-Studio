@@ -6,7 +6,7 @@ without hardcoding absolute paths.
 """
 
 import os
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 
@@ -30,6 +30,48 @@ def set_sqlite_pragma(dbapi_connection, connection_record):
     cursor.close()
 
 Base = declarative_base()
+
+
+def init_db():
+    """Create missing tables and the composite-key index idempotently.
+
+    ``Base.metadata.create_all`` creates tables that do not yet exist, but it
+    does not reliably add indexes/constraints to *existing* tables. The
+    ``uq_stories_id_project_id`` unique constraint is required as the parent
+    key for the composite foreign keys in StoryCharacter/StoryEnvironment, so
+    we ensure it exists on a pre-existing ``stories`` table before creating
+    the association tables. Re-running this function is safe and has no effect
+    when the schema is already up to date.
+    """
+    inspector = inspect(engine)
+    if "stories" in inspector.get_table_names():
+        existing_indexes = {
+            index["name"] for index in inspector.get_indexes("stories")
+        }
+        existing_constraints = {
+            constr["name"]
+            for constr in inspector.get_unique_constraints("stories")
+        }
+        if (
+            "uq_stories_id_project_id" not in existing_indexes
+            and "uq_stories_id_project_id" not in existing_constraints
+        ):
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_stories_id_project_id "
+                        "ON stories (id, project_id)"
+                    )
+                )
+
+    # Importing models registers them with Base.metadata; create_all then adds
+    # any missing tables (and their indexes/constraints) additively.
+    try:
+        from . import models  # noqa: F401  (registers tables)
+    except ImportError:
+        import models  # noqa: F401
+
+    Base.metadata.create_all(bind=engine)
 
 
 def get_db():

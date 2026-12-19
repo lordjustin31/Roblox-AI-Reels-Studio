@@ -6,10 +6,15 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    Boolean,
     DateTime,
     func,
     ForeignKey,
+    ForeignKeyConstraint,
     UniqueConstraint,
+    CheckConstraint,
+    Index,
+    text,
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.types import TypeDecorator
@@ -72,6 +77,21 @@ class Project(Base):
         cascade="all, delete-orphan",
     )
 
+    # Project-owned reusable characters and environments. Deleting a project
+    # cascades to its assets, their reference images, and their story
+    # associations (not to the stories themselves, which are removed by the
+    # project -> story cascade above).
+    characters = relationship(
+        "Character",
+        back_populates="project",
+        cascade="all, delete-orphan",
+    )
+    environments = relationship(
+        "Environment",
+        back_populates="project",
+        cascade="all, delete-orphan",
+    )
+
 
 class Story(Base):
     """Story model linked to a single project. Source of truth for story metadata."""
@@ -110,6 +130,30 @@ class Story(Base):
         order_by="Scene.order_index",
     )
 
+    # Many-to-many associations to project-owned characters and environments.
+    # Deleting a story cascades to its association rows (not to the assets).
+    # ``overlaps`` silences the warning about both this relationship and the
+    # asset-side ``story_associations`` writing the shared ``project_id`` column.
+    character_associations = relationship(
+        "StoryCharacter",
+        back_populates="story",
+        cascade="all, delete-orphan",
+        overlaps="story_associations",
+    )
+    environment_associations = relationship(
+        "StoryEnvironment",
+        back_populates="story",
+        cascade="all, delete-orphan",
+        overlaps="story_associations",
+    )
+
+    # The (id, project_id) pair is inherently unique because id is the primary
+    # key, but SQLite requires an explicit unique constraint/index to serve as
+    # the parent key for composite foreign keys in the association tables.
+    __table_args__ = (
+        UniqueConstraint("id", "project_id", name="uq_stories_id_project_id"),
+    )
+
 
 class Scene(Base):
     """Scene model linked to a single story. Scenes are ordered by ``order_index``."""
@@ -146,4 +190,304 @@ class Scene(Base):
     __table_args__ = (
         UniqueConstraint("story_id", "scene_number", name="uq_story_scene_number"),
         UniqueConstraint("story_id", "order_index", name="uq_story_order_index"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Character & Visual Asset models (Milestone 05A)
+#
+# Characters and environments are project-owned and reusable across multiple
+# stories within the same project. Story associations are recorded in the
+# StoryCharacter / StoryEnvironment join tables. Reference image metadata is
+# stored separately so an asset can have multiple image versions with at most
+# one designated primary.
+#
+# Approved assets only: AI-generated asset proposals are kept transient (not
+# persisted) until explicit human approval creates the asset rows. There is no
+# "unapproved" status in these tables; ``status`` reflects the asset lifecycle
+# (active | archived), not AI approval.
+# ---------------------------------------------------------------------------
+
+
+class Character(Base):
+    """A reusable, project-owned character approved for visual production."""
+
+    __tablename__ = "characters"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(
+        Integer,
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    visual_description = Column(Text, nullable=True)
+    status = Column(String(20), nullable=False, default="active", index=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    project = relationship("Project", back_populates="characters")
+
+    # Reference image versions. Deleting a character cascades to its references.
+    references = relationship(
+        "CharacterReference",
+        back_populates="character",
+        cascade="all, delete-orphan",
+        order_by="CharacterReference.version",
+    )
+
+    # Story associations. Deleting a character cascades to its association rows
+    # (not to the stories themselves). ``overlaps`` silences the warning about
+    # both this relationship and Story.character_associations writing the shared
+    # ``story_characters.project_id`` column (used by both composite FKs).
+    story_associations = relationship(
+        "StoryCharacter",
+        back_populates="character",
+        cascade="all, delete-orphan",
+        overlaps="character_associations",
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active', 'archived')",
+            name="ck_characters_status",
+        ),
+        # Composite uniqueness so this table can serve as the parent key for the
+        # StoryCharacter composite foreign key (character_id, project_id).
+        UniqueConstraint("id", "project_id", name="uq_characters_id_project_id"),
+    )
+
+
+class Environment(Base):
+    """A reusable, project-owned environment approved for visual production."""
+
+    __tablename__ = "environments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(
+        Integer,
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name = Column(String(255), nullable=False)
+    description = Column(Text, nullable=True)
+    visual_description = Column(Text, nullable=True)
+    status = Column(String(20), nullable=False, default="active", index=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    project = relationship("Project", back_populates="environments")
+
+    references = relationship(
+        "EnvironmentReference",
+        back_populates="environment",
+        cascade="all, delete-orphan",
+        order_by="EnvironmentReference.version",
+    )
+
+    story_associations = relationship(
+        "StoryEnvironment",
+        back_populates="environment",
+        cascade="all, delete-orphan",
+        overlaps="environment_associations",
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active', 'archived')",
+            name="ck_environments_status",
+        ),
+        UniqueConstraint("id", "project_id", name="uq_environments_id_project_id"),
+    )
+
+
+class CharacterReference(Base):
+    """A reference image version for a character.
+
+    ``file_path`` stores a path relative to a configured asset root, never an
+    arbitrary absolute path. ``version`` is a positive integer; uniqueness is
+    enforced per character, and versions are not required to be contiguous.
+    At most one reference per character may be primary (partial unique index).
+    """
+
+    __tablename__ = "character_references"
+
+    id = Column(Integer, primary_key=True, index=True)
+    character_id = Column(
+        Integer,
+        ForeignKey("characters.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    version = Column(Integer, nullable=False)
+    file_path = Column(Text, nullable=False)
+    is_primary = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    character = relationship("Character", back_populates="references")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "character_id", "version", name="uq_character_references_version"
+        ),
+        CheckConstraint("version >= 1", name="ck_character_references_version"),
+        CheckConstraint(
+            "is_primary IN (0, 1)", name="ck_character_references_is_primary"
+        ),
+        # Partial unique index: at most one primary reference per character.
+        # Zero primary references is permitted (including for assets with no
+        # references at all).
+        Index(
+            "uq_character_references_primary",
+            "character_id",
+            unique=True,
+            sqlite_where=text("is_primary = 1"),
+        ),
+    )
+
+
+class EnvironmentReference(Base):
+    """A reference image version for an environment (see CharacterReference)."""
+
+    __tablename__ = "environment_references"
+
+    id = Column(Integer, primary_key=True, index=True)
+    environment_id = Column(
+        Integer,
+        ForeignKey("environments.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    version = Column(Integer, nullable=False)
+    file_path = Column(Text, nullable=False)
+    is_primary = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    environment = relationship("Environment", back_populates="references")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "environment_id", "version", name="uq_environment_references_version"
+        ),
+        CheckConstraint("version >= 1", name="ck_environment_references_version"),
+        CheckConstraint(
+            "is_primary IN (0, 1)", name="ck_environment_references_is_primary"
+        ),
+        Index(
+            "uq_environment_references_primary",
+            "environment_id",
+            unique=True,
+            sqlite_where=text("is_primary = 1"),
+        ),
+    )
+
+
+class StoryCharacter(Base):
+    """Association between a story and a character within the same project.
+
+    Uses composite foreign keys (story_id, project_id) and (character_id,
+    project_id) so SQLite enforces that the story and character belong to the
+    same project, even for direct SQL writes.
+    """
+
+    __tablename__ = "story_characters"
+
+    story_id = Column(Integer, nullable=False, primary_key=True)
+    character_id = Column(Integer, nullable=False, primary_key=True)
+    # project_id participates in both composite FKs; it is not independently
+    # writable to a value that disagrees with either parent.
+    project_id = Column(Integer, nullable=False)
+
+    story = relationship(
+        "Story",
+        back_populates="character_associations",
+        overlaps="story_associations",
+    )
+    character = relationship(
+        "Character",
+        back_populates="story_associations",
+        overlaps="character_associations, story",
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["story_id", "project_id"],
+            ["stories.id", "stories.project_id"],
+            ondelete="CASCADE",
+            name="fk_story_characters_story_project",
+        ),
+        ForeignKeyConstraint(
+            ["character_id", "project_id"],
+            ["characters.id", "characters.project_id"],
+            ondelete="CASCADE",
+            name="fk_story_characters_character_project",
+        ),
+        Index("ix_story_characters_character_id", "character_id"),
+    )
+
+
+class StoryEnvironment(Base):
+    """Association between a story and an environment within the same project.
+
+    Uses composite foreign keys (story_id, project_id) and (environment_id,
+    project_id) so SQLite enforces that the story and environment belong to the
+    same project, even for direct SQL writes.
+    """
+
+    __tablename__ = "story_environments"
+
+    story_id = Column(Integer, nullable=False, primary_key=True)
+    environment_id = Column(Integer, nullable=False, primary_key=True)
+    project_id = Column(Integer, nullable=False)
+
+    story = relationship(
+        "Story",
+        back_populates="environment_associations",
+        overlaps="story_associations",
+    )
+    environment = relationship(
+        "Environment",
+        back_populates="story_associations",
+        overlaps="environment_associations, story",
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["story_id", "project_id"],
+            ["stories.id", "stories.project_id"],
+            ondelete="CASCADE",
+            name="fk_story_environments_story_project",
+        ),
+        ForeignKeyConstraint(
+            ["environment_id", "project_id"],
+            ["environments.id", "environments.project_id"],
+            ondelete="CASCADE",
+            name="fk_story_environments_environment_project",
+        ),
+        Index("ix_story_environments_environment_id", "environment_id"),
     )
