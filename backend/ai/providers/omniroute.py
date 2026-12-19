@@ -7,6 +7,7 @@ timeouts, strict response parsing, and secret redaction throughout.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import httpx
@@ -23,6 +24,48 @@ from ..types import AIChatRequest, AIChatResponse, ProviderHealth
 
 _HEALTH_PATH = "/v1/models"
 _CHAT_PATH = "/v1/chat/completions"
+
+logger = logging.getLogger(__name__)
+
+
+def _sanitized_response_meta(response: httpx.Response) -> dict:
+    """Return sanitized response metadata for diagnostics.
+
+    Never logs API keys, Authorization headers, full prompts, or generated
+    story content. Only safe metadata: status code, content type, and the
+    top-level JSON keys / choice/message field types.
+    """
+    meta: dict = {
+        "status_code": response.status_code,
+        "content_type": response.headers.get("content-type"),
+    }
+    try:
+        data = response.json()
+        if isinstance(data, dict):
+            meta["top_level_keys"] = sorted(data.keys())
+            choices = data.get("choices")
+            if isinstance(choices, list):
+                meta["choice_count"] = len(choices)
+                if choices:
+                    first = choices[0]
+                    if isinstance(first, dict):
+                        msg = first.get("message")
+                        if isinstance(msg, dict):
+                            meta["message_role"] = msg.get("role")
+                            content = msg.get("content")
+                            meta["content_type"] = (
+                                "str" if isinstance(content, str) else type(content).__name__
+                            )
+                            meta["has_refusal"] = "refusal" in msg
+                            meta["refusal_type"] = (
+                                type(msg.get("refusal")).__name__
+                                if "refusal" in msg
+                                else None
+                            )
+        return meta
+    except Exception:
+        meta["json_parse_error"] = True
+        return meta
 
 
 class OmniRouteClient:
@@ -143,6 +186,10 @@ class OmniRouteClient:
             ) from exc
 
         if response.status_code >= 400:
+            logger.warning(
+                "chat_completion HTTP error",
+                extra={"ai_provider_meta": _sanitized_response_meta(response)},
+            )
             raise AIProviderError(
                 f"AI provider returned HTTP {response.status_code}"
             )
@@ -150,6 +197,10 @@ class OmniRouteClient:
         try:
             data = response.json()
         except Exception as exc:
+            logger.warning(
+                "chat_completion malformed JSON",
+                extra={"ai_provider_meta": _sanitized_response_meta(response)},
+            )
             raise AIResponseError(
                 "AI provider returned a malformed response"
             ) from exc
@@ -157,6 +208,13 @@ class OmniRouteClient:
         try:
             return AIChatResponse.model_validate(data)
         except Exception as exc:
+            logger.warning(
+                "chat_completion response validation failed",
+                extra={
+                    "ai_provider_meta": _sanitized_response_meta(response),
+                    "validation_error": type(exc).__name__,
+                },
+            )
             raise AIResponseError(
                 "AI provider returned an unexpected response shape"
             ) from exc

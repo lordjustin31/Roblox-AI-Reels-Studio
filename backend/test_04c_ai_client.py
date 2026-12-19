@@ -95,6 +95,44 @@ def handler_malformed_json(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, content=b"{not valid json")
 
 
+def handler_refusal_null_content(request: httpx.Request) -> httpx.Response:
+    """OmniRoute refusal shape: content is null, refusal is set."""
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl_refusal_123",
+            "object": "chat.completion",
+            "model": "kc/kilo-auto/free",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "refusal": "I cannot fulfill this request.",
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
+        },
+    )
+
+
+def handler_empty_choices(request: httpx.Request) -> httpx.Response:
+    """Response with no choices at all."""
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl_empty_123",
+            "object": "chat.completion",
+            "model": "kc/kilo-auto/free",
+            "choices": [],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
+        },
+    )
+
+
 # ---------------------------------------------------------------------------
 # Configuration tests
 # ---------------------------------------------------------------------------
@@ -104,7 +142,27 @@ def test_settings_defaults():
     s = AISettings()
     check("base_url default", s.base_url == "http://localhost:20128")
     check("model_id default", s.model_id == "kc/kilo-auto/free")
-    check("timeout default", s.timeout_seconds == 30.0)
+    check("timeout default", s.timeout_seconds == 60.0)
+
+
+def test_settings_timeout_from_env():
+    """AI_TIMEOUT_SECONDS env var overrides the default timeout."""
+    os.environ["AI_TIMEOUT_SECONDS"] = "120"
+    try:
+        s = AISettings()
+        check("timeout env override 120", s.timeout_seconds == 120.0)
+    finally:
+        os.environ.pop("AI_TIMEOUT_SECONDS", None)
+
+
+def test_settings_timeout_invalid_falls_back():
+    """Invalid AI_TIMEOUT_SECONDS falls back to the default without raising."""
+    os.environ["AI_TIMEOUT_SECONDS"] = "not-a-number"
+    try:
+        s = AISettings()
+        check("timeout invalid falls back to 60", s.timeout_seconds == 60.0)
+    finally:
+        os.environ.pop("AI_TIMEOUT_SECONDS", None)
 
 
 def test_settings_missing_api_key_unconfigured():
@@ -334,6 +392,51 @@ def test_chat_completion_malformed_shape():
     asyncio.run(_test())
 
 
+def test_chat_completion_refusal_null_content():
+    """Refusal shape (content=null + refusal set) validates but yields no content."""
+    async def _test():
+        transport = make_transport_handler(handler_refusal_null_content)
+        s = AISettings()
+        s.api_key = "test-key-12345"
+        client = OmniRouteClient(s)
+        client._client = httpx.AsyncClient(transport=transport, base_url=s.base_url)
+        try:
+            req = AIChatRequest(messages=[AIChatMessage(role="user", content="hi")])
+            try:
+                resp = await client.chat_completion(req)
+                # Structurally valid response; content is None because model refused.
+                check("refusal response validates", True)
+                check("first_content is None", resp.first_content is None)
+                check("first choice refusal present", resp.choices[0].message.refusal is not None)
+            except AIResponseError:
+                check("refusal response raises AIResponseError", False, "Expected no exception - refusal is structurally valid")
+        finally:
+            await client.close()
+    asyncio.run(_test())
+
+
+def test_chat_completion_empty_choices():
+    """Empty choices list validates but first_content is None."""
+    async def _test():
+        transport = make_transport_handler(handler_empty_choices)
+        s = AISettings()
+        s.api_key = "test-key-12345"
+        client = OmniRouteClient(s)
+        client._client = httpx.AsyncClient(transport=transport, base_url=s.base_url)
+        try:
+            req = AIChatRequest(messages=[AIChatMessage(role="user", content="hi")])
+            try:
+                resp = await client.chat_completion(req)
+                check("empty choices validates", True)
+                check("first_content is None", resp.first_content is None)
+                check("choice count is 0", len(resp.choices) == 0)
+            except AIResponseError:
+                check("empty choices raises AIResponseError", False, "Expected no exception - empty choices is structurally valid")
+        finally:
+            await client.close()
+    asyncio.run(_test())
+
+
 # ---------------------------------------------------------------------------
 # API endpoint: GET /api/ai/health via TestClient
 # ---------------------------------------------------------------------------
@@ -395,6 +498,8 @@ if __name__ == "__main__":
         test_settings_defaults,
         test_settings_missing_api_key_unconfigured,
         test_settings_mask_api_key,
+        test_settings_timeout_from_env,
+        test_settings_timeout_invalid_falls_back,
         # Client health_check
         test_health_check_success,
         test_health_check_unconfigured,
@@ -409,6 +514,8 @@ if __name__ == "__main__":
         test_chat_completion_http_error,
         test_chat_completion_malformed_json,
         test_chat_completion_malformed_shape,
+        test_chat_completion_refusal_null_content,
+        test_chat_completion_empty_choices,
         # API endpoint
         test_api_ai_health_healthy,
         test_api_ai_health_unconfigured,

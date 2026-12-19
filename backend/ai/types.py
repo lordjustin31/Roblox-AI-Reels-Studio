@@ -9,10 +9,23 @@ from pydantic import BaseModel, Field
 
 
 class AIChatMessage(BaseModel):
-    """A single chat message."""
+    """A single chat message.
+
+    ``content`` is ``Optional[str]`` because OpenAI-compatible providers
+    (including OmniRoute) may return ``content: null`` together with a
+    ``refusal`` string when the model declines to answer. Such responses are
+    still structurally valid chat completions but carry no usable text, so
+    the caller must treat ``content=None`` as an empty/refusal response at
+    the business-logic level rather than as a malformed response.
+    """
 
     role: str = Field(..., description="Message role (system/user/assistant).")
-    content: str = Field(..., description="Message content.")
+    content: Optional[str] = Field(
+        None, description="Message content, or null if the model refused."
+    )
+    refusal: Optional[str] = Field(
+        None, description="Refusal reason, if the model declined to answer."
+    )
 
 
 class AIChatRequest(BaseModel):

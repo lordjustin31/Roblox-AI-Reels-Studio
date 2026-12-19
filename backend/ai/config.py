@@ -39,9 +39,9 @@ class AISettings:
         self.api_key: str = os.getenv("AI_API_KEY", "").strip()
         self.model_id: str = os.getenv("AI_MODEL_ID", "kc/kilo-auto/free")
         try:
-            self.timeout_seconds: float = float(os.getenv("AI_TIMEOUT_SECONDS", "30"))
+            self.timeout_seconds: float = float(os.getenv("AI_TIMEOUT_SECONDS", "60"))
         except ValueError:
-            self.timeout_seconds = 30.0
+            self.timeout_seconds = 60.0
 
     @property
     def is_configured(self) -> bool:
