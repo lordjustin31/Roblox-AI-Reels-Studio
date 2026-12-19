@@ -1,6 +1,7 @@
 """CRUD operations for Project management in SQLite."""
 
 from typing import List, Optional
+from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
@@ -342,3 +343,86 @@ def delete_story(db: Session, story_id: int) -> bool:
     db.delete(db_story)
     db.commit()
     return True
+
+
+def save_generated_story(
+    db: Session,
+    project_id: int,
+    story_data: schemas.StorySaveRequest,
+) -> models.Story:
+    """Save a user-reviewed generated story and all its scenes in one transaction.
+
+    Validates that the referenced project exists (raises HTTPException 404 if not).
+    Creates the Story record first, then creates each Scene linked to the new story.
+    If any database operation fails, the entire transaction is rolled back.
+
+    Args:
+        db: SQLAlchemy session.
+        project_id: ID of the parent project (validated for existence).
+        story_data: Validated story + scene data from the request.
+
+    Returns:
+        The created Story with its scenes loaded.
+
+    Raises:
+        HTTPException(404): If the project does not exist.
+        HTTPException(500): If any database operation fails (transaction rolled back).
+    """
+    # Validate that the project exists.
+    db_project = get_project(db, project_id)
+    if not db_project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project with id {project_id} not found",
+        )
+
+    try:
+        # Create the Story record.
+        db_story = models.Story(
+            project_id=project_id,
+            title=story_data.title,
+            hook=story_data.hook,
+            theme=story_data.theme,
+            language=story_data.language,
+            status=story_data.status,
+            estimated_duration_seconds=story_data.estimated_duration_seconds,
+        )
+        db.add(db_story)
+        db.flush()  # Get the story ID without committing yet.
+
+        # Create each Scene linked to the new story.
+        for scene_in in story_data.scenes:
+            db_scene = models.Scene(
+                story_id=db_story.id,
+                scene_number=scene_in.scene_number,
+                order_index=scene_in.order_index,
+                title=scene_in.title,
+                description=scene_in.description,
+                dialogue_en=scene_in.dialogue_en,
+                dialogue_filipino=scene_in.dialogue_filipino,
+                duration_seconds=scene_in.duration_seconds,
+                visual_prompt=scene_in.visual_prompt,
+                audio_cues=scene_in.audio_cues,
+                status=scene_in.status,
+            )
+            db.add(db_scene)
+
+        db.commit()
+        db.refresh(db_story)
+        return db_story
+
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Story could not be saved due to a constraint violation",
+        )
+    except HTTPException:
+        # Re-raise HTTPExceptions (e.g. 404) without rolling back again.
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save story due to a database error",
+        )

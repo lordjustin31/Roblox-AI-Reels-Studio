@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from typing import Optional, List
@@ -11,7 +12,12 @@ try:
         shutdown_ai_client,
         get_ai_client,
     )
-    from .ai.exceptions import AIConfigurationError
+    from .ai.exceptions import AIConfigurationError, AIError
+    from .ai.story_generator import (
+        StoryGenerationRequest,
+        StoryGenerationResponse,
+        generate_story,
+    )
 except ImportError:
     import models, schemas, crud, database
     from ai import (
@@ -19,7 +25,12 @@ except ImportError:
         shutdown_ai_client,
         get_ai_client,
     )
-    from ai.exceptions import AIConfigurationError
+    from ai.exceptions import AIConfigurationError, AIError
+    from ai.story_generator import (
+        StoryGenerationRequest,
+        StoryGenerationResponse,
+        generate_story,
+    )
 
 
 @asynccontextmanager
@@ -54,6 +65,33 @@ def root():
     }
 
 
+# ---------------------------------------------------------------------------
+# Global AI error handler
+# ---------------------------------------------------------------------------
+import logging as _logging
+
+_ai_logger = _logging.getLogger("ai.endpoint")
+
+
+@app.exception_handler(AIError)
+async def ai_error_handler(request, exc: AIError):
+    """Convert AI layer exceptions into FastAPI HTTP responses.
+
+    Maps each AIError subclass's status_code to an HTTP status. The message
+    is a sanitized user-facing string -- no credentials, headers, or raw
+    provider details are leaked.
+    """
+    _ai_logger.warning(
+        "AI exception handler: exc_type=%s status_code=%d stage=endpoint",
+        type(exc).__name__,
+        exc.status_code,
+    )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.message},
+    )
+
+
 @app.get("/api/health")
 def health_check():
     return {
@@ -83,6 +121,36 @@ async def ai_health_check():
         "provider": health.provider,
         "detail": health.detail,
     }
+
+
+@app.post(
+    "/api/ai/generate-story",
+    response_model=StoryGenerationResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Generate a story from a premise",
+    description=(
+        "Generates a structured story with scenes from a user premise using "
+        "the OmniRoute AI provider. No database records are created; project "
+        "association is handled by the separate save endpoint. No project_id "
+        "is required for generation."
+    ),
+    response_description="The generated story with its scenes.",
+)
+async def generate_story_endpoint(
+    request: StoryGenerationRequest,
+) -> StoryGenerationResponse:
+    """Generate a story with scenes from a premise.
+
+    - **premise**: User's story premise (1-2000 characters).
+    - **language**: Dialogue language: en | fil | mixed (default: en).
+    - **target_duration_seconds**: Target total duration (30-300 seconds, default: 60).
+    - **scene_count**: Number of scenes to generate (5-8, default: 6).
+
+    Returns the validated story title, hook, theme, language, estimated
+    duration, and scene list. Generation failures map to HTTP errors based on
+    the underlying AI exception type.
+    """
+    return await generate_story(request)
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +302,40 @@ def create_story_endpoint(
             status_code=status.HTTP_409_CONFLICT,
             detail="Parent project not found or story could not be created",
         )
+
+
+@app.post(
+    "/api/stories/save-generated",
+    response_model=schemas.StoryResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Save a reviewed generated story with its scenes",
+    description=(
+        "Saves a user-reviewed generated story and all its scenes into SQLite. "
+        "Validates that the referenced project exists, then persists the story "
+        "and scenes in a single transaction (rollback on any failure). "
+        "Does NOT call the AI provider."
+    ),
+    response_description="The saved story with its scenes and database IDs.",
+)
+def save_generated_story_endpoint(
+    request: schemas.StorySaveRequest,
+    db: Session = Depends(database.get_db),
+):
+    """Save a reviewed story and its scenes linked to a project.
+
+    - **project_id**: ID of the parent project (must exist, else 404)
+    - **title**: Story title (1-255 characters)
+    - **hook**, **theme**, **language**, **status**, **estimated_duration_seconds**: Story metadata
+    - **scenes**: Ordered list of scenes (scene_number 1-8, order_index >= 0)
+
+    Returns the created Story with its Scenes and database IDs. On any database
+    failure the entire transaction is rolled back, so no partial story is persisted.
+    """
+    return crud.save_generated_story(
+        db=db,
+        project_id=request.project_id,
+        story_data=request,
+    )
 
 
 @app.get(

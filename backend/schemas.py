@@ -186,5 +186,35 @@ class SceneReorderRequest(BaseModel):
     scene_ids: List[int] = Field(..., description="Scene IDs in desired order")
 
 
+class StorySaveRequest(BaseModel):
+    """Schema for saving a user-reviewed generated story and its scenes.
+
+    Reuses ``SceneBase`` for scene data (no ``story_id`` needed at request time
+    since the story is created first and its ID is then assigned to each scene).
+    """
+
+    project_id: int = Field(..., description="ID of the parent project")
+    title: str = Field(..., min_length=1, max_length=255, description="Story title")
+    hook: Optional[str] = Field(None, description="One-sentence story hook")
+    theme: Optional[str] = Field(None, max_length=100, description="Story theme/tone")
+    language: str = Field(
+        default="en",
+        description="Primary dialogue language: en | fil | mixed",
+    )
+    status: str = Field(
+        default="draft",
+        description="Story status: draft | generating | completed | failed",
+    )
+    estimated_duration_seconds: int = Field(
+        default=60,
+        ge=0,
+        description="Target story duration in seconds",
+    )
+    scenes: List[SceneBase] = Field(
+        default=[],
+        description="Scenes to save with the story",
+    )
+
+
 # Resolve forward reference for StoryResponse.scenes
 StoryResponse.model_rebuild()
