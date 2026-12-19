@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from typing import Optional, List
@@ -998,6 +998,49 @@ def delete_character_reference_endpoint(
     return None
 
 
+@app.get(
+    "/api/character-references/{reference_id}/file",
+    summary="Serve a character reference image file",
+)
+def serve_character_reference_file_endpoint(
+    reference_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Serve the stored image bytes for a character reference.
+
+    The filesystem path is resolved exclusively from the stored ``file_path``
+    through ``storage.resolve_relative_path``, which enforces containment
+    inside the configured storage root. Unsafe or missing files return 404;
+    no absolute server paths are exposed.
+    """
+    db_reference = crud.get_character_reference(db=db, reference_id=reference_id)
+    if not db_reference:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Character reference with id {reference_id} not found",
+        )
+    try:
+        resolved = storage.resolve_relative_path(db_reference.file_path)
+    except storage.InvalidAssetPathError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Character reference file for id {reference_id} not found",
+        )
+    if not resolved.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Character reference file for id {reference_id} not found",
+        )
+    try:
+        media_type = storage.media_type_for_path(db_reference.file_path)
+    except storage.InvalidAssetPathError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Character reference file for id {reference_id} not found",
+        )
+    return FileResponse(path=str(resolved), media_type=media_type)
+
+
 
 # ---------------------------------------------------------------------------
 # Environment Management Endpoints (under /api/environments)
@@ -1305,3 +1348,46 @@ def delete_environment_reference_endpoint(
             detail=f"Environment reference with id {reference_id} not found",
         )
     return None
+
+
+@app.get(
+    "/api/environment-references/{reference_id}/file",
+    summary="Serve an environment reference image file",
+)
+def serve_environment_reference_file_endpoint(
+    reference_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Serve the stored image bytes for an environment reference.
+
+    The filesystem path is resolved exclusively from the stored ``file_path``
+    through ``storage.resolve_relative_path``, which enforces containment
+    inside the configured storage root. Unsafe or missing files return 404;
+    no absolute server paths are exposed.
+    """
+    db_reference = crud.get_environment_reference(db=db, reference_id=reference_id)
+    if not db_reference:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Environment reference with id {reference_id} not found",
+        )
+    try:
+        resolved = storage.resolve_relative_path(db_reference.file_path)
+    except storage.InvalidAssetPathError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Environment reference file for id {reference_id} not found",
+        )
+    if not resolved.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Environment reference file for id {reference_id} not found",
+        )
+    try:
+        media_type = storage.media_type_for_path(db_reference.file_path)
+    except storage.InvalidAssetPathError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Environment reference file for id {reference_id} not found",
+        )
+    return FileResponse(path=str(resolved), media_type=media_type)

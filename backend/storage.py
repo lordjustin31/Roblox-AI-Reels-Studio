@@ -215,6 +215,22 @@ def save_image(data: bytes, relative_path: str) -> str:
     return relative_path
 
 
+def media_type_for_path(relative_path: str) -> str:
+    """Return the MIME type for a stored relative path's extension.
+
+    The extension must already be one of the accepted image extensions; this
+    helper only maps it to a media type and never touches the filesystem.
+    Raises ``InvalidAssetPathError`` for unsupported extensions.
+    """
+    ext = Path(relative_path).suffix.lower()
+    if ext == ".jpeg":
+        ext = ".jpg"
+    mime = _EXT_TO_MIME.get(ext)
+    if mime is None:
+        raise InvalidAssetPathError(f"Unsupported image extension: {ext!r}")
+    return mime
+
+
 def delete_file(relative_path: str) -> bool:
     """Delete a file by verified relative path. Returns True if it existed."""
     path = resolve_relative_path(relative_path)
