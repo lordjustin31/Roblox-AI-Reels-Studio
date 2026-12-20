@@ -478,5 +478,36 @@ class EnvironmentReferenceUpdate(BaseModel):
         return _validate_relative_file_path(v)
 
 
+# --- Story–Asset Associations (Milestone 05D) --------------------------------
+#
+# A story may be associated with multiple project-owned characters and
+# environments. Associations are many-to-many join rows; removing an
+# association never deletes the underlying asset.
+
+
+class StoryCharacterLink(BaseModel):
+    """Request body for associating a character with a story."""
+
+    character_id: int = Field(..., description="ID of the character to associate")
+
+
+class StoryEnvironmentLink(BaseModel):
+    """Request body for associating an environment with a story."""
+
+    environment_id: int = Field(..., description="ID of the environment to associate")
+
+
+class StoryAssetAssociationResponse(BaseModel):
+    """Response returned after creating (or finding) a story–asset association.
+
+    ``created`` is True when a new join row was inserted, False when the
+    association already existed (idempotent re-association).
+    """
+
+    story_id: int
+    project_id: int
+    created: bool
+
+
 # Resolve forward reference for StoryResponse.scenes
 StoryResponse.model_rebuild()

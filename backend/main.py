@@ -1549,3 +1549,203 @@ def storage_cleanup_orphans_endpoint(
         "incomplete_audit": result.incomplete_audit,
         "cleanup_aborted": result.cleanup_aborted,
     }
+
+
+# ---------------------------------------------------------------------------
+# Story–Asset Association Endpoints (Milestone 05D)
+# ---------------------------------------------------------------------------
+
+
+def _association_http_error(exc) -> HTTPException:
+    """Map a CRUD association error to an HTTPException."""
+    if exc.code == "cross_project":
+        return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message)
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=exc.message)
+
+
+@app.get(
+    "/api/stories/{story_id}/characters",
+    response_model=List[schemas.CharacterResponse],
+    summary="List characters associated with a story",
+)
+def list_story_characters_endpoint(
+    story_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Return the characters associated with a story.
+
+    - **story_id**: The unique identifier of the story
+    """
+    characters = crud.get_story_characters(db=db, story_id=story_id)
+    if characters is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Story with id {story_id} not found",
+        )
+    return characters
+
+
+@app.post(
+    "/api/stories/{story_id}/characters",
+    response_model=schemas.StoryAssetAssociationResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Associate a character with a story",
+)
+def associate_character_to_story_endpoint(
+    story_id: int,
+    link: schemas.StoryCharacterLink,
+    db: Session = Depends(database.get_db),
+):
+    """Associate an existing character with a story.
+
+    - **story_id**: The unique identifier of the story
+    - **character_id**: ID of the character to associate (must exist and belong
+      to the same project as the story)
+
+    Returns 201 when a new association is created, 200 when the association
+    already exists (idempotent). Returns 404 when the story or character is
+    missing, and 409 when they belong to different projects.
+    """
+    try:
+        association, created = crud.associate_character_to_story(
+            db=db, story_id=story_id, character_id=link.character_id
+        )
+    except crud.StoryAssetAssociationError as exc:
+        raise _association_http_error(exc)
+    status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "story_id": association.story_id,
+            "project_id": association.project_id,
+            "created": created,
+        },
+    )
+
+
+@app.delete(
+    "/api/stories/{story_id}/characters/{character_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Remove a character association from a story",
+)
+def remove_character_association_endpoint(
+    story_id: int,
+    character_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Remove the association between a story and a character.
+
+    The character itself is NOT deleted. Returns 404 when the story or the
+    association does not exist.
+    """
+    result = crud.remove_character_association(
+        db=db, story_id=story_id, character_id=character_id
+    )
+    if result == "story_not_found":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Story with id {story_id} not found",
+        )
+    if result == "association_not_found":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Association between story {story_id} and character "
+                f"{character_id} not found"
+            ),
+        )
+    return None
+
+
+@app.get(
+    "/api/stories/{story_id}/environments",
+    response_model=List[schemas.EnvironmentResponse],
+    summary="List environments associated with a story",
+)
+def list_story_environments_endpoint(
+    story_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Return the environments associated with a story.
+
+    - **story_id**: The unique identifier of the story
+    """
+    environments = crud.get_story_environments(db=db, story_id=story_id)
+    if environments is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Story with id {story_id} not found",
+        )
+    return environments
+
+
+@app.post(
+    "/api/stories/{story_id}/environments",
+    response_model=schemas.StoryAssetAssociationResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Associate an environment with a story",
+)
+def associate_environment_to_story_endpoint(
+    story_id: int,
+    link: schemas.StoryEnvironmentLink,
+    db: Session = Depends(database.get_db),
+):
+    """Associate an existing environment with a story.
+
+    - **story_id**: The unique identifier of the story
+    - **environment_id**: ID of the environment to associate (must exist and
+      belong to the same project as the story)
+
+    Returns 201 when a new association is created, 200 when the association
+    already exists (idempotent). Returns 404 when the story or environment is
+    missing, and 409 when they belong to different projects.
+    """
+    try:
+        association, created = crud.associate_environment_to_story(
+            db=db, story_id=story_id, environment_id=link.environment_id
+        )
+    except crud.StoryAssetAssociationError as exc:
+        raise _association_http_error(exc)
+    status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "story_id": association.story_id,
+            "project_id": association.project_id,
+            "created": created,
+        },
+    )
+
+
+@app.delete(
+    "/api/stories/{story_id}/environments/{environment_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Remove an environment association from a story",
+)
+def remove_environment_association_endpoint(
+    story_id: int,
+    environment_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Remove the association between a story and an environment.
+
+    The environment itself is NOT deleted. Returns 404 when the story or the
+    association does not exist.
+    """
+    result = crud.remove_environment_association(
+        db=db, story_id=story_id, environment_id=environment_id
+    )
+    if result == "story_not_found":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Story with id {story_id} not found",
+        )
+    if result == "association_not_found":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Association between story {story_id} and environment "
+                f"{environment_id} not found"
+            ),
+        )
+    return None

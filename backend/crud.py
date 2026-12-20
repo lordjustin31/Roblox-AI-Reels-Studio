@@ -879,3 +879,230 @@ def delete_environment_reference(db: Session, reference_id: int) -> bool:
     db.delete(db_reference)
     db.commit()
     return True
+
+
+# ---------------------------------------------------------------------------
+# Story–Asset Associations (Milestone 05D)
+# ---------------------------------------------------------------------------
+#
+# Associations are many-to-many join rows (story_characters / story_environments).
+# Removing an association deletes ONLY the join row; the underlying asset is
+# never deleted here. Both story and asset must exist and belong to the same
+# project. Duplicate associations are idempotent: the existing row is returned.
+
+
+class StoryAssetAssociationError(Exception):
+    """Raised when a story–asset association cannot be created.
+
+    ``code`` is one of: ``story_not_found``, ``asset_not_found``,
+    ``cross_project``.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def associate_character_to_story(
+    db: Session, story_id: int, character_id: int
+) -> tuple:
+    """Associate a character with a story.
+
+    Returns ``(association, created)`` where ``created`` is False when the
+    association already existed. Raises ``StoryAssetAssociationError`` when the
+    story or character is missing, or they belong to different projects.
+    """
+    story = get_story(db, story_id)
+    if not story:
+        raise StoryAssetAssociationError(
+            "story_not_found", f"Story with id {story_id} not found"
+        )
+    character = get_character(db, character_id)
+    if not character:
+        raise StoryAssetAssociationError(
+            "asset_not_found", f"Character with id {character_id} not found"
+        )
+    if character.project_id != story.project_id:
+        raise StoryAssetAssociationError(
+            "cross_project",
+            "Character and story must belong to the same project",
+        )
+
+    existing = (
+        db.query(models.StoryCharacter)
+        .filter(
+            models.StoryCharacter.story_id == story_id,
+            models.StoryCharacter.character_id == character_id,
+        )
+        .first()
+    )
+    if existing:
+        return existing, False
+
+    association = models.StoryCharacter(
+        story_id=story_id,
+        character_id=character_id,
+        project_id=story.project_id,
+    )
+    db.add(association)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        # A concurrent insert won the unique constraint race; return that row.
+        raced = (
+            db.query(models.StoryCharacter)
+            .filter(
+                models.StoryCharacter.story_id == story_id,
+                models.StoryCharacter.character_id == character_id,
+            )
+            .first()
+        )
+        if raced:
+            return raced, False
+        raise
+    db.refresh(association)
+    return association, True
+
+
+def associate_environment_to_story(
+    db: Session, story_id: int, environment_id: int
+) -> tuple:
+    """Associate an environment with a story. See associate_character_to_story."""
+    story = get_story(db, story_id)
+    if not story:
+        raise StoryAssetAssociationError(
+            "story_not_found", f"Story with id {story_id} not found"
+        )
+    environment = get_environment(db, environment_id)
+    if not environment:
+        raise StoryAssetAssociationError(
+            "asset_not_found", f"Environment with id {environment_id} not found"
+        )
+    if environment.project_id != story.project_id:
+        raise StoryAssetAssociationError(
+            "cross_project",
+            "Environment and story must belong to the same project",
+        )
+
+    existing = (
+        db.query(models.StoryEnvironment)
+        .filter(
+            models.StoryEnvironment.story_id == story_id,
+            models.StoryEnvironment.environment_id == environment_id,
+        )
+        .first()
+    )
+    if existing:
+        return existing, False
+
+    association = models.StoryEnvironment(
+        story_id=story_id,
+        environment_id=environment_id,
+        project_id=story.project_id,
+    )
+    db.add(association)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raced = (
+            db.query(models.StoryEnvironment)
+            .filter(
+                models.StoryEnvironment.story_id == story_id,
+                models.StoryEnvironment.environment_id == environment_id,
+            )
+            .first()
+        )
+        if raced:
+            return raced, False
+        raise
+    db.refresh(association)
+    return association, True
+
+
+
+
+def get_story_characters(db: Session, story_id: int):
+    """Return characters associated with a story, or None if the story is
+    missing."""
+    story = get_story(db, story_id)
+    if not story:
+        return None
+    return (
+        db.query(models.Character)
+        .join(
+            models.StoryCharacter,
+            models.StoryCharacter.character_id == models.Character.id,
+        )
+        .filter(models.StoryCharacter.story_id == story_id)
+        .order_by(models.Character.id)
+        .all()
+    )
+
+
+def get_story_environments(db: Session, story_id: int):
+    """Return environments associated with a story, or None if the story is
+    missing."""
+    story = get_story(db, story_id)
+    if not story:
+        return None
+    return (
+        db.query(models.Environment)
+        .join(
+            models.StoryEnvironment,
+            models.StoryEnvironment.environment_id == models.Environment.id,
+        )
+        .filter(models.StoryEnvironment.story_id == story_id)
+        .order_by(models.Environment.id)
+        .all()
+    )
+
+
+def remove_character_association(
+    db: Session, story_id: int, character_id: int
+) -> str:
+    """Remove a story–character association without touching the character.
+
+    Returns ``removed``, ``association_not_found``, or ``story_not_found``.
+    """
+    story = get_story(db, story_id)
+    if not story:
+        return "story_not_found"
+    association = (
+        db.query(models.StoryCharacter)
+        .filter(
+            models.StoryCharacter.story_id == story_id,
+            models.StoryCharacter.character_id == character_id,
+        )
+        .first()
+    )
+    if not association:
+        return "association_not_found"
+    db.delete(association)
+    db.commit()
+    return "removed"
+
+
+def remove_environment_association(
+    db: Session, story_id: int, environment_id: int
+) -> str:
+    """Remove a story–environment association without touching the environment.
+    See remove_character_association."""
+    story = get_story(db, story_id)
+    if not story:
+        return "story_not_found"
+    association = (
+        db.query(models.StoryEnvironment)
+        .filter(
+            models.StoryEnvironment.story_id == story_id,
+            models.StoryEnvironment.environment_id == environment_id,
+        )
+        .first()
+    )
+    if not association:
+        return "association_not_found"
+    db.delete(association)
+    db.commit()
+    return "removed"
