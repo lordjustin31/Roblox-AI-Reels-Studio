@@ -362,8 +362,12 @@ def test_cleanup_skips_symlinks():
             check("symlink not deleted",
                   orphan_full.is_symlink() or orphan_full.exists())
             check("outside target preserved", outside.exists())
+            symlink_findings = [
+                f for f in data["skipped"] + data["failed"]
+                if f["path"] == orphan_rel and f["reason"] == "symlink_not_allowed"
+            ]
             check("symlink count preserved",
-                  data["skipped_symlinks"] == 1, str(data["skipped_symlinks"]))
+                  len(symlink_findings) == 1, str(symlink_findings))
             check("symlink safe skip recorded",
                   any(f["path"] == orphan_rel and f["reason"] == "symlink_not_allowed"
                       for f in data["skipped"] + data["failed"]))
