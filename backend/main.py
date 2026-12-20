@@ -1,5 +1,5 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, HTTPException, status, UploadFile, File, Form
+from fastapi import FastAPI, Depends, HTTPException, Query, status, UploadFile, File, Form
 from fastapi.responses import JSONResponse, FileResponse
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -8,7 +8,7 @@ import io
 import logging
 
 try:
-    from . import models, schemas, crud, database, storage, config
+    from . import models, schemas, crud, database, storage, storage_audit, config
     from .ai import (
         init_ai_client,
         shutdown_ai_client,
@@ -21,7 +21,7 @@ try:
         generate_story,
     )
 except ImportError:
-    import models, schemas, crud, database, storage, config
+    import models, schemas, crud, database, storage, storage_audit, config
     from ai import (
         init_ai_client,
         shutdown_ai_client,
@@ -1455,3 +1455,95 @@ def serve_environment_reference_file_endpoint(
             detail=f"Environment reference file for id {reference_id} not found",
         )
     return FileResponse(path=str(resolved), media_type=media_type)
+
+
+# ---------------------------------------------------------------------------
+# Storage audit & orphan cleanup (05C Task 5)
+#
+# ACCESS CONTROL LIMITATION: these endpoints have no authentication or
+# network-origin restriction in the application. The application does not
+# bind itself to loopback; enforcement depends entirely on how uvicorn/a
+# reverse proxy is launched. Do not expose this API on an untrusted network.
+# Smallest mitigation: bind the server to 127.0.0.1 (or ::1) and/or block
+# these routes at the reverse proxy until an auth layer is added.
+# Dry-run is the default; deletion requires dry_run=false explicitly.
+# ---------------------------------------------------------------------------
+
+
+@app.get(
+    "/api/storage/audit",
+    summary="Audit storage for orphan and missing reference files",
+)
+def storage_audit_endpoint(
+    grace_seconds: float = Query(
+        storage_audit.DEFAULT_GRACE_SECONDS,
+        gt=0,
+        allow_inf_nan=False,
+        description="Positive, finite grace period in seconds",
+    ),
+    db: Session = Depends(database.get_db),
+):
+    """Read-only scan. Returns validated relative paths and generic codes."""
+    result = storage_audit.audit_storage(db, grace_seconds=grace_seconds)
+
+    def finding(f):
+        return {"path": storage_audit._safe_path(f.path), "reason": f.reason}
+
+    return {
+        "orphans": [
+            finding(f) for f in result.orphans if f.kind == "orphan"
+        ],
+        "skipped": [
+            finding(f) for f in result.orphans if f.kind == "skipped"
+        ],
+        "missing": [finding(f) for f in result.missing],
+        "unknown_files": result.unknown_files,
+        "skipped_symlinks": result.skipped_symlinks,
+        "scanned_files": result.scanned_files,
+        "referenced_paths": result.referenced_paths,
+        "errors": result.errors,
+        "failed": [finding(f) for f in result.failed],
+    }
+
+
+@app.post(
+    "/api/storage/cleanup-orphans",
+    summary="Preview or delete orphan reference files",
+)
+def storage_cleanup_orphans_endpoint(
+    dry_run: bool = True,
+    grace_seconds: float = Query(
+        storage_audit.DEFAULT_GRACE_SECONDS,
+        gt=0,
+        allow_inf_nan=False,
+        description="Positive, finite grace period in seconds",
+    ),
+    db: Session = Depends(database.get_db),
+):
+    """Delete orphan files only when ``dry_run=false`` is passed explicitly.
+
+    Every candidate is revalidated against the DB and filesystem immediately
+    before unlink. Dry runs report candidates in ``would_delete``; only
+    successful unlinks are reported in ``deleted``.
+    """
+    result = storage_audit.cleanup_orphans(
+        db, dry_run=dry_run, grace_seconds=grace_seconds
+    )
+    return {
+        "dry_run": result.dry_run,
+        "errors": result.errors,
+        "deleted": [storage_audit._safe_path(p) for p in result.deleted],
+        "would_delete": [
+            storage_audit._safe_path(p) for p in result.would_delete
+        ],
+        "skipped": [
+            {"path": storage_audit._safe_path(f.path), "reason": f.reason}
+            for f in result.skipped
+        ],
+        "failed": [
+            {"path": storage_audit._safe_path(f.path), "reason": f.reason}
+            for f in result.failed
+        ],
+        "incomplete_audit": result.incomplete_audit,
+        "cleanup_aborted": result.cleanup_aborted,
+    }

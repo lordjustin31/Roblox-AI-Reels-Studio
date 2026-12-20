@@ -1,0 +1,142 @@
+name: Backend Linux Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend-linux-tests:
+    name: Backend tests (Ubuntu, POSIX)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Print Python version and operating system
+        run: |
+          python --version
+          python -c 'import os, platform, sys; print(f"Python: {sys.version}"); print(f"Platform: {platform.platform()}"); print(f"os.name: {os.name}")'
+          uname -a
+          test "$(python -c 'import os; print(os.name)')" = "posix"
+
+      - name: Create virtual environment and install dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/backend-venv"
+          VENV_PYTHON="$RUNNER_TEMP/backend-venv/bin/python"
+          "$VENV_PYTHON" -m pip install --upgrade pip
+          "$VENV_PYTHON" -m pip install -r backend/requirements.txt
+          "$VENV_PYTHON" -m pip install Pillow
+          echo "$RUNNER_TEMP/backend-venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=$RUNNER_TEMP/backend-venv" >> "$GITHUB_ENV"
+          python -c 'import os, sys; print(f"Test interpreter: {sys.executable}"); print(f"os.name: {os.name}")'
+
+      - name: Copy backend into isolated temporary workspace
+        run: |
+          rm -rf "$RUNNER_TEMP/backend-test-work"
+          mkdir -p "$RUNNER_TEMP/backend-test-work"
+          cp -R backend/. "$RUNNER_TEMP/backend-test-work/"
+          rm -f "$RUNNER_TEMP/backend-test-work/reels_studio.db"
+          rm -rf "$RUNNER_TEMP/backend-test-work/uploads"
+          echo "TEST_WORKDIR=$RUNNER_TEMP/backend-test-work" >> "$GITHUB_ENV"
+          test ! -e "$RUNNER_TEMP/backend-test-work/reels_studio.db"
+          test ! -e "$RUNNER_TEMP/backend-test-work/uploads"
+
+      - name: Compile backend validation files
+        working-directory: ${{ env.TEST_WORKDIR }}
+        run: |
+          python -m py_compile storage_audit.py test_05c_storage_audit.py main.py
+
+      - name: Run focused storage audit tests
+        working-directory: ${{ env.TEST_WORKDIR }}
+        shell: bash
+        run: |
+          set -o pipefail
+          python test_05c_storage_audit.py 2>&1 | tee "$RUNNER_TEMP/test_05c_storage_audit.linux.log"
+
+      - name: Verify POSIX storage audit tests executed
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/test_05c_storage_audit.linux.log"
+          required_tests=(
+            test_cleanup_skips_symlinks
+            test_revalidation_aborts_on_db_error
+            test_unit_revalidation_skips_newly_referenced
+            test_symlink_swap_race_is_fail_closed
+            test_stat_failure_aborts_actual_cleanup
+            test_posix_final_file_replacement_rejected
+            test_posix_final_symlink_replacement_rejected
+            test_posix_parent_directory_replacement_rejected
+            test_posix_file_identity_mismatch_rejected
+            test_unchanged_audited_identity_permits_deletion
+            test_audited_file_replacement_prevents_service_cleanup
+            test_audited_file_symlink_replacement_prevents_service_cleanup
+          )
+
+          echo "POSIX test execution verification:"
+          for test_name in "${required_tests[@]}"; do
+            grep -Fq "Running $test_name" "$log" || {
+              echo "::error::POSIX test did not execute: $test_name"
+              exit 1
+            }
+            if grep -Fq "  SKIP: $test_name:" "$log"; then
+              echo "::error::POSIX test was skipped: $test_name"
+              exit 1
+            fi
+            echo "  executed (not skipped): $test_name"
+          done
+
+          grep -Fq "  SKIP: test_windows_cleanup_remains_fail_closed:" "$log" || {
+            echo "::error::Expected Windows-only test to be skipped on Ubuntu"
+            exit 1
+          }
+
+          unexpected_skips=$(grep -F '  SKIP:' "$log" | grep -Fv '  SKIP: test_windows_cleanup_remains_fail_closed:' || true)
+          if [ -n "$unexpected_skips" ]; then
+            echo "::error::Unexpected skipped tests on Ubuntu:"
+            echo "$unexpected_skips"
+            exit 1
+          fi
+
+          grep -F 'RESULTS:' "$log"
+          grep -Eq '^RESULTS: [0-9]+ passed, 0 failed out of 39 tests$' "$log"
+
+      - name: Run every backend test script
+        working-directory: ${{ env.TEST_WORKDIR }}
+        shell: bash
+        run: |
+          set -o pipefail
+          failed=0
+          shopt -s nullglob
+          test_files=(test_*.py)
+          if [ "${#test_files[@]}" -eq 0 ]; then
+            echo "::error::No backend test scripts found"
+            exit 1
+          fi
+
+          printf 'Backend test scripts (%d):\n' "${#test_files[@]}"
+          printf '  %s\n' "${test_files[@]}"
+
+          for test_file in "${test_files[@]}"; do
+            echo
+            echo "===== FILE: $test_file ====="
+            if python "$test_file" 2>&1 | tee "$RUNNER_TEMP/${test_file}.log"; then
+              echo "===== PASSED: $test_file ====="
+            else
+              echo "::error::Backend test script failed: $test_file"
+              failed=1
+            fi
+          done
+
+          exit "$failed"
