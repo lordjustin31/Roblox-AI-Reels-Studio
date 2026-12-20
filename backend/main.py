@@ -1494,7 +1494,9 @@ def storage_audit_endpoint(
             finding(f) for f in result.orphans if f.kind == "orphan"
         ],
         "skipped": [
-            finding(f) for f in result.orphans if f.kind == "skipped"
+            finding(f)
+            for f in result.orphans + result.skipped
+            if f.kind == "skipped"
         ],
         "missing": [finding(f) for f in result.missing],
         "unknown_files": result.unknown_files,

@@ -362,7 +362,8 @@ def test_cleanup_skips_symlinks():
             check("symlink not deleted",
                   orphan_full.is_symlink() or orphan_full.exists())
             check("outside target preserved", outside.exists())
-            data = resp.json()
+            check("symlink count preserved",
+                  data["skipped_symlinks"] == 1, str(data["skipped_symlinks"]))
             check("symlink safe skip recorded",
                   any(f["path"] == orphan_rel and f["reason"] == "symlink_not_allowed"
                       for f in data["skipped"] + data["failed"]))
@@ -423,12 +424,13 @@ def test_revalidation_aborts_on_db_error():
 
             original_validate = storage_audit._validate_no_follow_path
             storage_audit._validate_no_follow_path = (
-                lambda root, rel, audited_identity=None: (
+                lambda root, rel, audited_identity=None, audited_fingerprint=None: (
                     storage_audit.ValidatedFile(
                         parent_path=(root / rel).parent,
                         name=(root / rel).name,
                         parent_identity=(0, 0),
                         file_identity=audited_identity,
+                        file_fingerprint=audited_fingerprint,
                     ),
                     None,
                 )
@@ -441,11 +443,28 @@ def test_revalidation_aborts_on_db_error():
                 storage_audit._path_is_referenced = real
             db.close()
 
-            # First candidate failed; second must be skipped, not deleted.
-            check("db error recorded", any(f.kind == "failed" for f in result.failed))
-            check("abort preserved second file",
-                  any(s.path == r2 and "aborted" in s.reason for s in result.skipped))
-            check("second file still on disk", (root / r2).exists())
+            # The first candidate processed fails; every other candidate must
+            # be skipped with the abort code, regardless of os.walk ordering.
+            failed_paths = [f.path for f in result.failed]
+            check("db error recorded",
+                  failed_paths and all(
+                      f.reason == "database_revalidation_failed"
+                      for f in result.failed
+                  ), str(failed_paths))
+            candidate_paths = {r1, r2}
+            check("exactly one candidate failed",
+                  len(failed_paths) == 1 and failed_paths[0] in candidate_paths,
+                  str(failed_paths))
+            failed_path = failed_paths[0] if len(failed_paths) == 1 else None
+            aborted_paths = [
+                s.path for s in result.skipped if "aborted" in s.reason
+            ]
+            expected_aborted = candidate_paths - {failed_path}
+            check("remaining candidates aborted exactly once",
+                  sorted(aborted_paths) == sorted(expected_aborted),
+                  f"expected={sorted(expected_aborted)} got={sorted(aborted_paths)}")
+            check("all candidates preserved",
+                  all((root / rel).exists() for rel in candidate_paths))
         finally:
             clear_override()
 
@@ -470,12 +489,13 @@ def test_unit_revalidation_skips_newly_referenced():
             original_revalidation = storage_audit._path_is_referenced
             original_validate = storage_audit._validate_no_follow_path
             storage_audit._validate_no_follow_path = (
-                lambda root, rel, audited_identity=None: (
+                lambda root, rel, audited_identity=None, audited_fingerprint=None: (
                     storage_audit.ValidatedFile(
                         parent_path=(root / rel).parent,
                         name=(root / rel).name,
                         parent_identity=(0, 0),
                         file_identity=audited_identity,
+                        file_fingerprint=audited_fingerprint,
                     ),
                     None,
                 )
@@ -894,7 +914,7 @@ def test_missing_and_invalid_audit_identity_fail_closed():
             db = SessionLocal(bind=eng)
 
             validated, error = storage_audit._validate_no_follow_path(
-                root.resolve(), rel, None
+                root.resolve(), rel, None, _fingerprint_for(root, rel)
             )
             check("missing identity rejected", validated is None
                   and error == "missing_file_identity", str(error))
@@ -903,7 +923,7 @@ def test_missing_and_invalid_audit_identity_fail_closed():
                          (1.0, 2), (1, "2"), (True, 2)]
             for identity in malformed:
                 validated, error = storage_audit._validate_no_follow_path(
-                    root.resolve(), rel, identity
+                    root.resolve(), rel, identity, _fingerprint_for(root, rel)
                 )
                 check(f"malformed identity rejected: {identity!r}",
                       validated is None and error == "invalid_file_identity",
@@ -1050,12 +1070,18 @@ def test_endpoint_cleanup_response_is_sanitized():
             orphan_full = write_orphan_file(root, rel)
             original_finding = storage_audit.AuditFinding
 
-            def poisoned_finding(kind, path, reason="", file_identity=None):
+            def poisoned_finding(
+                kind, path, reason="", file_identity=None,
+                file_fingerprint=None,
+            ):
                 if kind == "orphan":
                     return original_finding(
-                        kind, fake_absolute, fake_error, (99, 123)
+                        kind, fake_absolute, fake_error, (99, 123),
+                        (1, 2, 3),
                     )
-                return original_finding(kind, path, reason, file_identity)
+                return original_finding(
+                    kind, path, reason, file_identity, file_fingerprint
+                )
 
             storage_audit.AuditFinding = poisoned_finding
             try:
@@ -1072,6 +1098,7 @@ def test_endpoint_cleanup_response_is_sanitized():
             check("response omits st_dev", "st_dev" not in body, body)
             check("response omits st_ino", "st_ino" not in body, body)
             check("response omits file_identity", "file_identity" not in body, body)
+            check("response omits fingerprint value", "(1, 2, 3)" not in body, body)
 
             data = resp.json()
             reported_paths = (
@@ -1152,11 +1179,50 @@ def _identity_for(root, rel):
     return (int(info.st_dev), int(info.st_ino))
 
 
-def _posix_validate(root, rel, audited_identity=None):
+def _fingerprint_for(root, rel):
+    info = (Path(root).resolve() / rel).stat()
+    return (int(info.st_ctime_ns), int(info.st_mtime_ns), int(info.st_size))
+
+
+def _audit_for(db, grace_seconds=storage_audit.DEFAULT_GRACE_SECONDS):
+    """Capture an audit snapshot before a test creates a post-audit race."""
+    return storage_audit.audit_storage(db, grace_seconds=grace_seconds)
+
+
+def _use_stale_audit(db, audit):
+    """Inject a captured audit result into the next cleanup call."""
+    original = storage_audit.audit_storage
+
+    def stale_audit(db_, grace_seconds):
+        assert db_ is db
+        return audit
+
+    storage_audit.audit_storage = stale_audit
+    return original
+
+
+def _restore_audit(original):
+    storage_audit.audit_storage = original
+
+
+def _validated_from_audit(root, rel, audit):
+    orphan = next(f for f in audit.orphans if f.path == rel)
+    validated, error = storage_audit._validate_no_follow_path(
+        Path(root).resolve(), rel, orphan.file_identity,
+        orphan.file_fingerprint,
+    )
+    if error is not None:
+        raise AssertionError(f"validation failed unexpectedly: {error}")
+    return validated
+
+
+def _posix_validate(root, rel, audited_identity=None, audited_fingerprint=None):
     if audited_identity is None:
         audited_identity = _identity_for(root, rel)
+    if audited_fingerprint is None:
+        audited_fingerprint = _fingerprint_for(root, rel)
     validated, error = storage_audit._validate_no_follow_path(
-        Path(root).resolve(), rel, audited_identity
+        Path(root).resolve(), rel, audited_identity, audited_fingerprint
     )
     if error is not None:
         raise AssertionError(f"validation failed unexpectedly: {error}")
@@ -1356,12 +1422,13 @@ def test_revalidation_table_failures_prevent_deletion():
             original = storage_audit._path_is_referenced
             original_validate = storage_audit._validate_no_follow_path
             storage_audit._validate_no_follow_path = (
-                lambda root, rel, audited_identity=None: (
+                lambda root, rel, audited_identity=None, audited_fingerprint=None: (
                     storage_audit.ValidatedFile(
                         parent_path=(root / rel).parent,
                         name=(root / rel).name,
                         parent_identity=(0, 0),
                         file_identity=audited_identity,
+                        file_fingerprint=audited_fingerprint,
                     ),
                     None,
                 )
@@ -1389,7 +1456,7 @@ def test_revalidation_table_failures_prevent_deletion():
 
 
 def test_audit_captures_file_identity_internally():
-    """Audit findings retain device/inode identity for cleanup binding."""
+    """Audit findings retain identity and fingerprint for cleanup binding."""
     rel = "project_1/characters/character_1/v1_aaaaaaaaaaaa.png"
     with tempfile.TemporaryDirectory() as tmp:
         eng = make_engine()
@@ -1397,19 +1464,95 @@ def test_audit_captures_file_identity_internally():
         root = Path(tmp)
         try:
             full = write_orphan_file(root, rel)
-            expected = (full.stat().st_dev, full.stat().st_ino)
+            info = full.stat()
+            expected = (info.st_dev, info.st_ino)
+            expected_fingerprint = _fingerprint_for(root, rel)
             db = SessionLocal(bind=eng)
             result = storage_audit.audit_storage(db)
             db.close()
             orphan = next(f for f in result.orphans if f.path == rel)
             check("audit finding captures identity",
                   orphan.file_identity == expected, str(orphan.file_identity))
+            check("audit finding captures fingerprint",
+                  orphan.file_fingerprint == expected_fingerprint,
+                  str(orphan.file_fingerprint))
 
             serialized = repr(client.get("/api/storage/audit").json())
             check("audit response omits st_dev", "st_dev" not in serialized)
             check("audit response omits st_ino", "st_ino" not in serialized)
             check("audit response omits file identity",
                   "file_identity" not in serialized)
+            check("audit response omits fingerprint",
+                  "file_fingerprint" not in serialized
+                  and "ctime_ns" not in serialized
+                  and "mtime_ns" not in serialized)
+        finally:
+            clear_override()
+
+
+def test_missing_and_invalid_audit_fingerprint_fail_closed():
+    """Validation and cleanup must never re-capture a missing fingerprint."""
+    rel = "project_1/characters/character_1/v1_aaaaaaaaaaaa.png"
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = make_engine()
+        make_client(eng, tmp)
+        root = Path(tmp)
+        try:
+            full = write_orphan_file(root, rel)
+            identity = _identity_for(root, rel)
+            fingerprint = _fingerprint_for(root, rel)
+
+            validated, error = storage_audit._validate_no_follow_path(
+                root.resolve(), rel, identity, None
+            )
+            check("missing fingerprint rejected", validated is None
+                  and error == "missing_file_identity", str(error))
+
+            malformed = [
+                "1,2,3", 1, (1, 2), (1, 2, 3, 4), (-1, 2, 3),
+                (1, -2, 3), (1, 2, -3), (1.0, 2, 3), (1, "2", 3),
+                (True, 2, 3), (1, 2, False), set(fingerprint),
+            ]
+            for value in malformed:
+                validated, error = storage_audit._validate_no_follow_path(
+                    root.resolve(), rel, identity, value
+                )
+                check(f"malformed fingerprint rejected: {value!r}",
+                      validated is None and error == "invalid_file_identity",
+                      str(error))
+
+            db = SessionLocal(bind=eng)
+            real_audit = storage_audit.audit_storage
+
+            def audit_without_fingerprint(db_, grace_seconds):
+                result = real_audit(db_, grace_seconds=grace_seconds)
+                for finding in result.orphans:
+                    if finding.kind == "orphan":
+                        finding.file_fingerprint = None
+                return result
+
+            delete_calls = []
+            real_delete = storage_audit._delete_no_follow
+
+            def track_delete(validated_file):
+                delete_calls.append(validated_file)
+                return real_delete(validated_file)
+
+            storage_audit.audit_storage = audit_without_fingerprint
+            storage_audit._delete_no_follow = track_delete
+            try:
+                result = storage_audit.cleanup_orphans(db, dry_run=False)
+            finally:
+                storage_audit.audit_storage = real_audit
+                storage_audit._delete_no_follow = real_delete
+
+            check("missing fingerprint never reaches delete",
+                  delete_calls == [], str(delete_calls))
+            check("missing fingerprint reported generically",
+                  any(f.reason == "missing_file_identity" for f in result.failed))
+            check("missing fingerprint has no deletions", result.deleted == [])
+            check("missing fingerprint preserves file", full.exists())
+            db.close()
         finally:
             clear_override()
 
@@ -1429,7 +1572,8 @@ def test_unchanged_audited_identity_permits_deletion():
             audit = storage_audit.audit_storage(db)
             orphan = next(f for f in audit.orphans if f.path == rel)
             validated, error = storage_audit._validate_no_follow_path(
-                root.resolve(), rel, orphan.file_identity
+                root.resolve(), rel,
+                orphan.file_identity, orphan.file_fingerprint
             )
             check("unchanged audit identity validates", error is None, str(error))
             check("unchanged identity delete succeeds",
@@ -1452,7 +1596,8 @@ def test_audited_file_replacement_prevents_service_cleanup():
         try:
             full = write_orphan_file(root, rel)
             db = SessionLocal(bind=eng)
-            audit = storage_audit.audit_storage(db)
+            # Capture the audit before the post-audit replacement race.
+            audit = _audit_for(db)
             orphan = next(f for f in audit.orphans if f.path == rel)
             full.unlink()
             full.write_bytes(b"replacement")
@@ -1460,20 +1605,27 @@ def test_audited_file_replacement_prevents_service_cleanup():
             real_validate = storage_audit._validate_no_follow_path
             calls = []
 
-            def validate_with_audit(root_arg, rel_arg, audited_identity=None):
-                calls.append(audited_identity)
+            def validate_with_audit(
+                root_arg, rel_arg, audited_identity=None, audited_fingerprint=None
+            ):
+                calls.append((audited_identity, audited_fingerprint))
                 return real_validate(
-                    root_arg, rel_arg, audited_identity
+                    root_arg, rel_arg, audited_identity, audited_fingerprint
                 )
 
+            original_audit = _use_stale_audit(db, audit)
             storage_audit._validate_no_follow_path = validate_with_audit
             try:
                 result = storage_audit.cleanup_orphans(db, dry_run=False)
             finally:
                 storage_audit._validate_no_follow_path = real_validate
+                _restore_audit(original_audit)
 
-            check("cleanup passes audit identity to validation",
-                  calls == [orphan.file_identity], str(calls))
+            check(
+                "cleanup passes audited identity and fingerprint to validation",
+                calls == [(orphan.file_identity, orphan.file_fingerprint)],
+                str(calls),
+            )
             check("replacement reported generically",
                   any(f.path == rel
                       and f.reason == "file_identity_mismatch"
@@ -1498,20 +1650,29 @@ def test_audited_file_symlink_replacement_prevents_service_cleanup():
         try:
             full = write_orphan_file(root, rel)
             db = SessionLocal(bind=eng)
-            audit = storage_audit.audit_storage(db)
+            # Capture the audit before the post-audit symlink replacement.
+            audit = _audit_for(db)
             orphan = next(f for f in audit.orphans if f.path == rel)
             target = root / "protected_target.png"
             target.write_bytes(b"do not delete")
             full.unlink()
             full.symlink_to(target)
 
-            result = storage_audit.cleanup_orphans(db, dry_run=False)
+            original_audit = _use_stale_audit(db, audit)
+            try:
+                result = storage_audit.cleanup_orphans(db, dry_run=False)
+            finally:
+                _restore_audit(original_audit)
             check("audited symlink replacement target preserved", target.exists())
             check("audited symlink replacement reported",
                   any(f.path == rel
                       and f.reason == "symlink_not_allowed"
                       for f in result.failed))
             check("audited symlink replacement not deleted", result.deleted == [])
+            check("stale audit identity was used",
+                  orphan.file_identity is not None
+                  and orphan.file_fingerprint is not None,
+                  str(orphan))
             payload = repr({
                 "failed": [{"path": f.path, "reason": f.reason}
                            for f in result.failed],
@@ -1632,6 +1793,7 @@ if __name__ == "__main__":
         test_reference_revalidation_queries_both_tables,
         test_revalidation_table_failures_prevent_deletion,
         test_audit_captures_file_identity_internally,
+        test_missing_and_invalid_audit_fingerprint_fail_closed,
         test_unchanged_audited_identity_permits_deletion,
         test_audited_file_replacement_prevents_service_cleanup,
         test_audited_file_symlink_replacement_prevents_service_cleanup,

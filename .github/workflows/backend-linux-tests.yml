@@ -110,7 +110,7 @@ jobs:
           fi
 
           grep -F 'RESULTS:' "$log"
-          grep -Eq '^RESULTS: [0-9]+ passed, 0 failed out of 39 tests$' "$log"
+          grep -Eq '^RESULTS: [0-9]+ passed, 0 failed out of 40 tests$' "$log"
 
       - name: Run every backend test script
         working-directory: ${{ env.TEST_WORKDIR }}

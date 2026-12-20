@@ -22,8 +22,9 @@ Safety model:
   reference created after the audit snapshot is never deleted.
 - Incomplete audits (any traversal error, stat failure, or directory
   classification failure) always abort actual destructive cleanup.
-- Every orphan must carry a valid audit-time ``(st_dev, st_ino)`` identity;
-  missing or malformed identities fail closed and never authorize deletion.
+- Every orphan must carry a valid audit-time ``(st_dev, st_ino)`` identity and
+  internal file fingerprint; missing or malformed values fail closed and never
+  authorize deletion.
 - Grace period: files younger than ``grace_seconds`` are excluded from
   cleanup candidates to avoid racing in-flight uploads.
 - No absolute paths in API responses: only validated relative paths and
@@ -36,9 +37,11 @@ TRUST BOUNDARY:
   configured root and rejects unexpected directory identity changes; this
   is not a substitute for filesystem-level access control.
 - A validating open plus a later unlink is not a kernel-atomic transaction.
-  Retaining the audited ``(st_dev, st_ino)`` closes the common replacement
-  race, but a malicious process with write access to managed directories
-  remains outside the supported deployment boundary.
+  Retaining the audited ``(st_dev, st_ino)`` plus an internal metadata
+  fingerprint closes the common replacement race, but a malicious process with
+  write access to managed directories remains outside the supported deployment
+  boundary. Metadata can also be legitimately changed by a trusted writer;
+  such changes are rejected rather than silently re-authenticated.
 """
 
 from __future__ import annotations
@@ -51,7 +54,7 @@ import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator, List, Optional, Set, Tuple
+from typing import Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from sqlalchemy.orm import Session
 
@@ -107,20 +110,31 @@ _ERROR_DIRECTORY_IDENTITY = "directory_identity_mismatch"
 _ERROR_FILE_IDENTITY = "file_identity_mismatch"
 _ERROR_MISSING_FILE_IDENTITY = "missing_file_identity"
 _ERROR_INVALID_FILE_IDENTITY = "invalid_file_identity"
+_ERROR_MISSING_FILE_FINGERPRINT = "missing_file_identity"
+_ERROR_INVALID_FILE_FINGERPRINT = "invalid_file_identity"
 _ERROR_INCOMPLETE_AUDIT = "incomplete_audit_cleanup_aborted"
+
+
+# Internal file fingerprint: ctime_ns, mtime_ns, size. It is never serialized
+# in API responses; clients receive only the generic identity codes above.
+FileFingerprint = Tuple[int, int, int]
+IdentityLike = Union[Tuple[int, ...], List[int]]
+FingerprintLike = Optional[Sequence[int]]
 
 
 @dataclass
 class AuditFinding:
     """A single audit observation. ``path`` is always storage-relative.
 
-    ``file_identity`` is internal-only and is never included in API responses.
+    ``file_identity`` and ``file_fingerprint`` are internal-only and are never
+    included in API responses.
     """
 
     kind: str  # "orphan" | "missing" | "unknown" | "skipped"
     path: str  # relative path, or "" for non-file findings
     reason: str = ""
     file_identity: Optional[Tuple[int, int]] = None
+    file_fingerprint: FingerprintLike = None
 
 
 @dataclass
@@ -129,6 +143,7 @@ class AuditResult:
 
     orphans: List[AuditFinding] = field(default_factory=list)
     missing: List[AuditFinding] = field(default_factory=list)
+    skipped: List[AuditFinding] = field(default_factory=list)
     failed: List[AuditFinding] = field(default_factory=list)
     unknown_files: int = 0
     skipped_symlinks: int = 0
@@ -212,12 +227,14 @@ def _iter_storage_files(
         Path,
         Optional[float],
         Optional[Tuple[int, int]],
+        Optional[FileFingerprint],
         Optional[str],
     ]
 ]:
     """Yield file metadata captured from the same no-follow stat.
 
-    The tuple is ``(relative_path, Path, mtime, file_identity, error_code)``.
+    The tuple is
+    ``(relative_path, Path, mtime, file_identity, file_fingerprint, error_code)``.
     Directory symlinks are never traversed. Stat and traversal errors are
     reported as per-file error codes instead of being converted to mtime=0.
     """
@@ -255,14 +272,15 @@ def _iter_storage_files(
                     rel,
                     full,
                     stats.st_mtime,
-                    (int(stats.st_dev), int(stats.st_ino)),
+                    _identity(stats),
+                    _fingerprint(stats),
                     None,
                 )
             except OSError:
-                yield rel, full, None, None, _ERROR_STAT
+                yield rel, full, None, None, None, _ERROR_STAT
 
     if walk_errors:
-        yield "", root, None, None, _ERROR_DIRECTORY_CLASSIFICATION
+        yield "", root, None, None, None, _ERROR_DIRECTORY_CLASSIFICATION
 
 
 def audit_storage(db: Session, grace_seconds: float = DEFAULT_GRACE_SECONDS) -> AuditResult:
@@ -288,7 +306,14 @@ def audit_storage(db: Session, grace_seconds: float = DEFAULT_GRACE_SECONDS) -> 
     now = time.time()
     disk_paths: Set[str] = set()
 
-    for rel, full, mtime, file_identity, error_code in _iter_storage_files(root):
+    for (
+        rel,
+        full,
+        mtime,
+        file_identity,
+        file_fingerprint,
+        error_code,
+    ) in _iter_storage_files(root):
         if error_code is not None:
             if error_code in (_ERROR_TRAVERSAL, _ERROR_DIRECTORY_CLASSIFICATION):
                 result.errors.append(error_code)
@@ -302,6 +327,9 @@ def audit_storage(db: Session, grace_seconds: float = DEFAULT_GRACE_SECONDS) -> 
         try:
             if full.is_symlink():
                 result.skipped_symlinks += 1
+                result.skipped.append(
+                    AuditFinding("skipped", rel, _ERROR_SYMLINK)
+                )
                 continue
         except OSError:
             result.failed.append(AuditFinding("failed", rel, _ERROR_STAT))
@@ -315,13 +343,21 @@ def audit_storage(db: Session, grace_seconds: float = DEFAULT_GRACE_SECONDS) -> 
         if age < grace_seconds:
             result.orphans.append(
                 AuditFinding(
-                    "skipped", rel, "within grace period", file_identity
+                    "skipped",
+                    rel,
+                    "within grace period",
+                    file_identity,
+                    file_fingerprint,
                 )
             )
         else:
             result.orphans.append(
                 AuditFinding(
-                    "orphan", rel, "no database reference", file_identity
+                    "orphan",
+                    rel,
+                    "no database reference",
+                    file_identity,
+                    file_fingerprint,
                 )
             )
 
@@ -364,11 +400,21 @@ class ValidatedFile:
     name: str
     parent_identity: Tuple[int, int]
     file_identity: Tuple[int, int]
+    file_fingerprint: FileFingerprint
 
 
 def _identity(info: os.stat_result) -> Tuple[int, int]:
     """Return the ``(device, inode)`` pair used for identity binding."""
     return (int(info.st_dev), int(info.st_ino))
+
+
+def _fingerprint(info: os.stat_result) -> FileFingerprint:
+    """Return the internal metadata fingerprint from the supplied stat."""
+    return (
+        int(info.st_ctime_ns),
+        int(info.st_mtime_ns),
+        int(info.st_size),
+    )
 
 
 def _validate_audited_identity(
@@ -392,23 +438,46 @@ def _validate_audited_identity(
     return None
 
 
+def _validate_audited_fingerprint(
+    audited_fingerprint: FingerprintLike,
+) -> Optional[str]:
+    """Return a generic error code unless the fingerprint has strict shape."""
+    if audited_fingerprint is None:
+        return _ERROR_MISSING_FILE_FINGERPRINT
+
+    if isinstance(audited_fingerprint, (str, bytes, bool)) or not isinstance(
+        audited_fingerprint, Sequence
+    ):
+        return _ERROR_INVALID_FILE_FINGERPRINT
+    if len(audited_fingerprint) != 3:
+        return _ERROR_INVALID_FILE_FINGERPRINT
+    for value in audited_fingerprint:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return _ERROR_INVALID_FILE_FINGERPRINT
+    return None
+
+
 def _validate_no_follow_path(
     root: Path,
     relative_path: str,
     audited_identity: Optional[Tuple[int, int]],
+    audited_fingerprint: FingerprintLike = None,
 ) -> Tuple[Optional[ValidatedFile], Optional[str]]:
     """Validate a relative path without following symlinks and pin identity.
 
     POSIX traversal opens each ancestor from the configured root with
     ``O_NOFOLLOW`` and verifies that the path still resolves to the opened
-    directory. A valid ``audited_identity`` is mandatory; the final no-follow
-    stat must still match the identity captured during the original audit.
-    Windows lacks the required descriptor-relative primitives, so destructive
-    validation fails closed there.
+    directory. A valid ``audited_identity`` and ``audited_fingerprint`` are
+    mandatory; the final no-follow stat must still match both values captured
+    during the original audit. Windows lacks the required descriptor-relative
+    primitives, so destructive validation fails closed there.
     """
     identity_error = _validate_audited_identity(audited_identity)
     if identity_error is not None:
         return None, identity_error
+    fingerprint_error = _validate_audited_fingerprint(audited_fingerprint)
+    if fingerprint_error is not None:
+        return None, fingerprint_error
 
     try:
         storage.resolve_relative_path(relative_path)
@@ -483,7 +552,11 @@ def _validate_no_follow_path(
         return None, _ERROR_NOT_REGULAR_FILE
 
     current_identity = _identity(final_info)
-    if current_identity != tuple(audited_identity):
+    current_fingerprint = _fingerprint(final_info)
+    if (
+        current_identity != tuple(audited_identity)
+        or current_fingerprint != tuple(audited_fingerprint)
+    ):
         return None, _ERROR_FILE_IDENTITY
 
     return (
@@ -492,6 +565,7 @@ def _validate_no_follow_path(
             name=parts[-1],
             parent_identity=parent_identity,
             file_identity=current_identity,
+            file_fingerprint=current_fingerprint,
         ),
         None,
     )
@@ -502,8 +576,9 @@ def _delete_no_follow(validated: ValidatedFile) -> Optional[str]:
 
     On POSIX, the configured root hierarchy is reopened with ``O_NOFOLLOW``,
     each ancestor identity is checked, and the final directory entry is
-    compared with the audited ``(st_dev, st_ino)`` before unlink. Windows has
-    no atomic no-follow unlink primitive, so destructive cleanup fails closed.
+    compared with the audited ``(st_dev, st_ino)`` and internal fingerprint
+    before unlink. Windows has no atomic no-follow unlink primitive, so
+    destructive cleanup fails closed.
 
     Returns ``None`` on success, ``"already_gone"`` if the name disappeared,
     or a generic error code.
@@ -552,7 +627,10 @@ def _delete_no_follow(validated: ValidatedFile) -> Optional[str]:
             return _ERROR_SYMLINK
         if not stat.S_ISREG(info.st_mode):
             return _ERROR_NOT_REGULAR_FILE
-        if _identity(info) != validated.file_identity:
+        if (
+            _identity(info) != validated.file_identity
+            or _fingerprint(info) != validated.file_fingerprint
+        ):
             return _ERROR_FILE_IDENTITY
 
         try:
@@ -593,6 +671,8 @@ def cleanup_orphans(
     """
     result = CleanupResult(dry_run=dry_run)
     audit = audit_storage(db, grace_seconds=grace_seconds)
+    for finding in audit.skipped:
+        result.skipped.append(finding)
     for finding in audit.failed:
         result.failed.append(finding)
 
@@ -617,11 +697,9 @@ def cleanup_orphans(
         return result
 
     root = storage.settings.asset_storage_root.resolve()
+    orphan_candidates = [f for f in audit.orphans if f.kind == "orphan"]
 
-    for finding in audit.orphans:
-        if finding.kind != "orphan":
-            result.skipped.append(finding)
-            continue
+    for candidate_index, finding in enumerate(orphan_candidates):
         rel = finding.path
 
         # 0. Never authorize deletion from a finding without a valid audit-time
@@ -633,10 +711,23 @@ def cleanup_orphans(
             result.skipped.append(AuditFinding("skipped", rel, identity_error))
             continue
 
+        fingerprint_error = _validate_audited_fingerprint(
+            finding.file_fingerprint
+        )
+        if fingerprint_error is not None:
+            result.failed.append(
+                AuditFinding("failed", rel, fingerprint_error)
+            )
+            result.skipped.append(
+                AuditFinding("skipped", rel, fingerprint_error)
+            )
+            continue
+
         # 1. No-follow filesystem revalidation on the ORIGINAL path, including
-        # comparison with the identity captured when this file was audited.
+        # comparison with the identity and fingerprint captured when this file
+        # was audited.
         final_path, error_code = _validate_no_follow_path(
-            root, rel, finding.file_identity
+            root, rel, finding.file_identity, finding.file_fingerprint
         )
         if error_code is not None:
             result.failed.append(AuditFinding("failed", rel, error_code))
@@ -654,11 +745,10 @@ def cleanup_orphans(
             )
             result.cleanup_aborted = True
             # Stop destructive work; preserve everything not yet processed.
-            for remaining in audit.orphans[audit.orphans.index(finding) + 1:]:
-                if remaining.kind == "orphan":
-                    result.skipped.append(
-                        AuditFinding("skipped", remaining.path, "cleanup_aborted")
-                    )
+            for remaining in orphan_candidates[candidate_index + 1:]:
+                result.skipped.append(
+                    AuditFinding("skipped", remaining.path, "cleanup_aborted")
+                )
             return result
 
         if dry_run:
