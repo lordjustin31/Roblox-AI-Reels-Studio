@@ -210,4 +210,3 @@ if __name__ == "__main__":
     test_duplicate_association()
     print(f"\n{len(passed)} passed, {len(failed)} failed")
     sys.exit(1 if failed else 0)
-
