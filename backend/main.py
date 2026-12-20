@@ -20,6 +20,11 @@ try:
         StoryGenerationResponse,
         generate_story,
     )
+    from .ai.asset_extractor import (
+        AssetExtractionRequest,
+        AssetExtractionResponse,
+        extract_assets,
+    )
 except ImportError:
     import models, schemas, crud, database, storage, storage_audit, config
     from ai import (
@@ -32,6 +37,11 @@ except ImportError:
         StoryGenerationRequest,
         StoryGenerationResponse,
         generate_story,
+    )
+    from ai.asset_extractor import (
+        AssetExtractionRequest,
+        AssetExtractionResponse,
+        extract_assets,
     )
 
 
@@ -153,6 +163,45 @@ async def generate_story_endpoint(
     the underlying AI exception type.
     """
     return await generate_story(request)
+
+
+@app.post(
+    "/api/ai/extract-assets",
+    response_model=AssetExtractionResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Extract reusable assets from a story",
+    description=(
+        "Analyzes a story's scenes using the OmniRoute AI provider to identify "
+        "reusable characters and environments. Returns transient proposals "
+        "with backend-computed duplicate detection and scene ID filtering. "
+        "No database records are created."
+    ),
+    response_description="Validated asset proposals with duplicate detection results.",
+)
+async def extract_assets_endpoint(
+    request: AssetExtractionRequest,
+    db: Session = Depends(database.get_db),
+) -> AssetExtractionResponse:
+    """Extract character and environment proposals from a story.
+
+    - **story_id**: ID of the story to analyze (required).
+
+    Returns validated proposals with backend-computed fields:
+    - ``is_duplicate``: whether the asset name matches an existing project asset.
+    - ``existing_asset_id``: ID of the matching existing asset, if any.
+    - ``existing_asset_name``: Name of the matching existing asset, if any.
+    - ``scene_ids``: filtered to only include valid scene IDs from this story.
+
+    Invalid or foreign scene IDs are silently dropped. Empty scene_ids lists
+    are allowed. Stories with no scenes return empty scene_ids arrays.
+
+    Raises HTTP 404 if the story does not exist. AI errors map to HTTP errors
+    based on the underlying AI exception type.
+    """
+    try:
+        return await extract_assets(request, db)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
 
 # ---------------------------------------------------------------------------
