@@ -244,6 +244,88 @@ export interface AssetExtractionResponse {
   environments: AssetProposal[];
 }
 
+// ---------------------------------------------------------------------------
+// Story–Asset association types (matching backend schemas.py)
+// ---------------------------------------------------------------------------
+
+export interface CharacterReference {
+  id: number;
+  version: number;
+  file_path: string;
+  is_primary: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Character {
+  id: number;
+  project_id: number;
+  name: string;
+  description: string | null;
+  visual_description: string | null;
+  status: string;
+  references: CharacterReference[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EnvironmentReference {
+  id: number;
+  version: number;
+  file_path: string;
+  is_primary: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Environment {
+  id: number;
+  project_id: number;
+  name: string;
+  description: string | null;
+  visual_description: string | null;
+  status: string;
+  references: EnvironmentReference[];
+  created_at: string;
+  updated_at: string;
+}
+
+// ---------------------------------------------------------------------------
+// Batch asset approval types (matching backend schemas.py AssetApproval*)
+// ---------------------------------------------------------------------------
+
+export interface ApprovedCharacterProposal {
+  name: string;
+  description?: string | null;
+  visual_description?: string | null;
+}
+
+export interface ApprovedEnvironmentProposal {
+  name: string;
+  description?: string | null;
+  visual_description?: string | null;
+}
+
+export interface AssetApprovalRequest {
+  characters: ApprovedCharacterProposal[];
+  environments: ApprovedEnvironmentProposal[];
+}
+
+export interface ApprovedAssetResult {
+  id: number;
+  name: string;
+  created: boolean;
+}
+
+export interface AssetApprovalResponse {
+  story_id: number;
+  project_id: number;
+  characters: ApprovedAssetResult[];
+  environments: ApprovedAssetResult[];
+  created_count: number;
+  reused_count: number;
+}
+
 export interface ApiErrorBody {
   detail?: string;
 }

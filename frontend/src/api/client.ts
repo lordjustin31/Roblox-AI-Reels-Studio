@@ -26,6 +26,10 @@ import type {
   StoryGenerationResponse,
   StorySaveRequest,
   AssetExtractionResponse,
+  Character,
+  Environment,
+  AssetApprovalRequest,
+  AssetApprovalResponse,
 } from '@/types';
 
 export class ApiError extends Error {
@@ -322,6 +326,39 @@ export async function extractAssets(
   return post<AssetExtractionResponse>(API_CONFIG.ENDPOINTS.AI_EXTRACT_ASSETS, {
     story_id: storyId,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Story–Asset association API functions
+// ---------------------------------------------------------------------------
+
+/**
+ * Fetch characters associated with a story.
+ */
+export async function fetchStoryCharacters(storyId: number): Promise<Character[]> {
+  return get<Character[]>(`${API_CONFIG.ENDPOINTS.STORIES}/${storyId}/characters`);
+}
+
+/**
+ * Fetch environments associated with a story.
+ */
+export async function fetchStoryEnvironments(storyId: number): Promise<Environment[]> {
+  return get<Environment[]>(`${API_CONFIG.ENDPOINTS.STORIES}/${storyId}/environments`);
+}
+
+/**
+ * Submit approved asset proposals for a story. The backend creates or reuses
+ * project assets and writes story associations in a single transaction.
+ * Only {name, description, visual_description} may be sent per proposal.
+ */
+export async function approveStoryAssets(
+  storyId: number,
+  approval: AssetApprovalRequest
+): Promise<AssetApprovalResponse> {
+  return post<AssetApprovalResponse>(
+    `${API_CONFIG.ENDPOINTS.STORIES}/${storyId}/assets/approve`,
+    approval
+  );
 }
 
 // ---------------------------------------------------------------------------
