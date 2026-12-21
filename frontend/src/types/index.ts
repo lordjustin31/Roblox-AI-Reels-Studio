@@ -221,6 +221,29 @@ export interface StorySaveRequest {
   scenes: GeneratedScene[];
 }
 
+// ---------------------------------------------------------------------------
+// AI asset extraction types (matching backend ai/asset_extractor.py)
+// ---------------------------------------------------------------------------
+
+export interface AssetExtractionRequest {
+  story_id: number;
+}
+
+export interface AssetProposal {
+  name: string;
+  description: string | null;
+  visual_description: string | null;
+  scene_ids: number[];
+  is_duplicate: boolean;
+  existing_asset_id: number | null;
+  existing_asset_name: string | null;
+}
+
+export interface AssetExtractionResponse {
+  characters: AssetProposal[];
+  environments: AssetProposal[];
+}
+
 export interface ApiErrorBody {
   detail?: string;
 }

@@ -458,3 +458,84 @@
   align-items: center;
   gap: 6px;
 }
+
+/* --- Extracted assets section --- */
+
+.asset-group {
+  margin-top: 16px;
+}
+
+.asset-group-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: #e2e2ea;
+  margin: 0 0 10px;
+}
+
+.asset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.asset-card {
+  background: #16161d;
+  border: 1px solid #2a2a36;
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
+.asset-card-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.asset-card-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: #e2e2ea;
+}
+
+.asset-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+
+.asset-badge-duplicate {
+  background: rgba(251, 191, 36, 0.15);
+  color: #fbbf24;
+  border: 1px solid rgba(251, 191, 36, 0.4);
+}
+
+.asset-card-description {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: #b0b0b8;
+  line-height: 1.5;
+}
+
+.asset-card-visual {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: #9494a0;
+  line-height: 1.5;
+}
+
+.asset-card-scenes {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: #7c7c88;
+}
+
+.asset-card-duplicate-note {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: #fbbf24;
+  font-style: italic;
+}

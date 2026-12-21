@@ -22,6 +22,7 @@ export const API_CONFIG = {
     SCENES: '/api/scenes',
     AI: '/api/ai',
     AI_GENERATE_STORY: '/api/ai/generate-story',
+    AI_EXTRACT_ASSETS: '/api/ai/extract-assets',
   } as const,
 };
 

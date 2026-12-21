@@ -25,6 +25,7 @@ import type {
   StoryGenerationRequest,
   StoryGenerationResponse,
   StorySaveRequest,
+  AssetExtractionResponse,
 } from '@/types';
 
 export class ApiError extends Error {
@@ -304,6 +305,23 @@ export async function generateStory(
     API_CONFIG.ENDPOINTS.AI_GENERATE_STORY,
     request
   );
+}
+
+// ---------------------------------------------------------------------------
+// AI asset extraction API functions
+// ---------------------------------------------------------------------------
+
+/**
+ * Extract reusable character and environment asset proposals from a saved
+ * story's scenes via the AI provider. Returns transient proposals with
+ * backend-computed duplicate detection; nothing is persisted.
+ */
+export async function extractAssets(
+  storyId: number
+): Promise<AssetExtractionResponse> {
+  return post<AssetExtractionResponse>(API_CONFIG.ENDPOINTS.AI_EXTRACT_ASSETS, {
+    story_id: storyId,
+  });
 }
 
 // ---------------------------------------------------------------------------

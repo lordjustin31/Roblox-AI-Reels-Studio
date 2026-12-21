@@ -6,13 +6,23 @@
  */
 
 import { useState, useEffect, useCallback } from 'react';
-import type { StoryResponse, ApiErrorBody } from '@/types';
-import { fetchStory, ApiError } from '@/api/client';
+import type {
+  StoryResponse,
+  ApiErrorBody,
+  AssetExtractionResponse,
+  AssetProposal,
+} from '@/types';
+import { fetchStory, extractAssets, ApiError } from '@/api/client';
+import './Story.css';
 
 export function StoryDetail({ storyId }: { storyId: number }) {
   const [story, setStory] = useState<StoryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const [extracting, setExtracting] = useState(false);
+  const [extractError, setExtractError] = useState<string | null>(null);
+  const [assets, setAssets] = useState<AssetExtractionResponse | null>(null);
 
   const loadStory = useCallback(async () => {
     setLoading(true);
@@ -38,6 +48,23 @@ export function StoryDetail({ storyId }: { storyId: number }) {
   const goBack = useCallback(() => {
     window.location.hash = '/story';
   }, []);
+
+  const handleExtractAssets = useCallback(async () => {
+    setExtracting(true);
+    setExtractError(null);
+    try {
+      const result = await extractAssets(storyId);
+      setAssets(result);
+    } catch (err) {
+      setExtractError(
+        err instanceof ApiError
+          ? `Asset extraction failed: ${(err.body as ApiErrorBody)?.detail || err.status}`
+          : 'Failed to extract assets'
+      );
+    } finally {
+      setExtracting(false);
+    }
+  }, [storyId]);
 
   // Loading state.
   if (loading) {
@@ -79,11 +106,25 @@ export function StoryDetail({ storyId }: { storyId: number }) {
     (sum, scene) => sum + (scene.duration_seconds ?? 0),
     0
   );
+
+  // Map scene database IDs to human-readable scene numbers so extracted
+  // asset proposals display the same numbering used in the scene list.
+  const sceneNumberById = new Map<number, number>(
+    story.scenes.map((scene) => [scene.id, scene.scene_number])
+  );
   return (
     <main className="page-container story-page">
       <div className="page-actions">
         <button className="btn-secondary" type="button" onClick={goBack}>
           &larr; Back to Story Generator
+        </button>
+        <button
+          className="btn-generate"
+          type="button"
+          onClick={handleExtractAssets}
+          disabled={extracting}
+        >
+          {extracting ? 'Extracting...' : assets ? 'Re-extract Assets' : 'Extract Assets'}
         </button>
       </div>
       <header className="story-header">
@@ -139,6 +180,46 @@ export function StoryDetail({ storyId }: { storyId: number }) {
           <span className="detail-value">{story.updated_at}</span>
         </div>
       </div>
+
+      {extractError && <div className="alert alert-error">{extractError}</div>}
+
+      {assets && (
+        <div className="section-card">
+          <h2 className="section-title">Extracted Assets</h2>
+          <p className="page-description">
+            AI-proposed reusable characters and environments for this story.
+            These are review proposals only — nothing has been saved yet.
+          </p>
+          {assets.characters.length === 0 && assets.environments.length === 0 ? (
+            <div className="empty-state">
+              <p>No assets were identified in this story.</p>
+            </div>
+          ) : (
+            <>
+              {assets.characters.length > 0 && (
+                <div className="asset-group">
+                  <h3 className="asset-group-title">Characters ({assets.characters.length})</h3>
+                  <div className="asset-list">
+                    {assets.characters.map((asset, i) => (
+                      <AssetCard key={`char-${i}`} asset={asset} sceneNumberById={sceneNumberById} />
+                    ))}
+                  </div>
+                </div>
+              )}
+              {assets.environments.length > 0 && (
+                <div className="asset-group">
+                  <h3 className="asset-group-title">Environments ({assets.environments.length})</h3>
+                  <div className="asset-list">
+                    {assets.environments.map((asset, i) => (
+                      <AssetCard key={`env-${i}`} asset={asset} sceneNumberById={sceneNumberById} />
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       <div className="section-card">
         <h2 className="section-title">Scenes ({story.scenes.length})</h2>
@@ -200,5 +281,56 @@ export function StoryDetail({ storyId }: { storyId: number }) {
         </div>
       </div>
     </main>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// AssetCard — displays a single extracted character/environment proposal
+// ---------------------------------------------------------------------------
+
+function AssetCard({
+  asset,
+  sceneNumberById,
+}: {
+  asset: AssetProposal;
+  sceneNumberById: Map<number, number>;
+}) {
+  // Resolve database scene IDs to human-readable scene numbers. IDs that do
+  // not correspond to a loaded scene are dropped rather than shown raw.
+  const sceneNumbers = asset.scene_ids
+    .map((id) => sceneNumberById.get(id))
+    .filter((n): n is number => n !== undefined);
+
+  return (
+    <div className="asset-card">
+      <div className="asset-card-header">
+        <span className="asset-card-name">{asset.name}</span>
+        {asset.is_duplicate && (
+          <span className="asset-badge asset-badge-duplicate" title="Matches an existing project asset">
+            Duplicate
+          </span>
+        )}
+      </div>
+      {asset.description && (
+        <p className="asset-card-description">{asset.description}</p>
+      )}
+      {asset.visual_description && (
+        <p className="asset-card-visual">
+          <strong>Visual:</strong> {asset.visual_description}
+        </p>
+      )}
+      {sceneNumbers.length > 0 && (
+        <p className="asset-card-scenes">
+          Appears in scene{sceneNumbers.length !== 1 ? 's' : ''}:{' '}
+          {sceneNumbers.join(', ')}
+        </p>
+      )}
+      {asset.is_duplicate && asset.existing_asset_name && (
+        <p className="asset-card-duplicate-note">
+          Matches existing asset &ldquo;{asset.existing_asset_name}&rdquo;
+          {asset.existing_asset_id ? ` (#${asset.existing_asset_id})` : ''}
+        </p>
+      )}
+    </div>
   );
 }
