@@ -85,6 +85,11 @@
   transform: scale(0.98);
 }
 
+.btn-primary:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .btn-icon {
   width: 16px;
   height: 16px;
