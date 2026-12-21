@@ -1106,3 +1106,189 @@ def remove_environment_association(
     db.delete(association)
     db.commit()
     return "removed"
+
+
+def approve_asset_proposals(
+    db: Session,
+    story_id: int,
+    approval: schemas.AssetApprovalRequest,
+) -> dict:
+    """Persist approved character and environment proposals for one story.
+
+    Project ownership is always derived from the story. Existing active assets
+    in the same project are reused by trimmed, case-insensitive exact name
+    match; their stored details are never modified. New assets and all story
+    associations are committed together in one transaction.
+    """
+    story = get_story(db, story_id)
+    if not story:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Story with id {story_id} not found",
+        )
+
+    project_id = story.project_id
+    character_results: List[dict] = []
+    environment_results: List[dict] = []
+    created_count = 0
+    reused_count = 0
+
+    def _normalized_names(proposals) -> List[str]:
+        names = [proposal.name.strip().lower() for proposal in proposals]
+        if len(names) != len(set(names)):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="duplicate asset names are not allowed in the same batch",
+            )
+        return names
+
+    def _fetch_all_pages(fetch_fn, project_id: int, page_size: int = 100) -> List:
+        """Fetch all records using offset/limit pagination."""
+        all_records = []
+        skip = 0
+        while True:
+            page = fetch_fn(
+                db,
+                skip=skip,
+                limit=page_size,
+                project_id=project_id,
+                status="active",
+            )
+            if not page:
+                break
+            all_records.extend(page)
+            if len(page) < page_size:
+                break
+            skip += page_size
+        return all_records
+
+    def _build_results(proposals, asset_kind: str) -> List[dict]:
+        return [
+            {
+                "id": None,
+                "name": proposal.name,
+                "created": True,
+                "asset_type": asset_kind,
+                "description": proposal.description,
+                "visual_description": proposal.visual_description,
+            }
+            for proposal in proposals
+        ]
+
+    def _process_asset(
+        proposals,
+        assets,
+        association_model,
+        asset_id_field: str,
+        asset_kind: str,
+        results: List[dict],
+        names: List[str],
+    ) -> None:
+        nonlocal created_count, reused_count
+
+        matches = {}
+        for asset in assets:
+            key = asset.name.strip().lower()
+            if key not in matches:
+                matches[key] = asset
+
+        for proposal, name in zip(proposals, names):
+            asset = matches.get(name)
+            if asset is None:
+                asset = models.Character(
+                    project_id=project_id,
+                    name=proposal.name,
+                    description=proposal.description,
+                    visual_description=proposal.visual_description,
+                    status="active",
+                ) if asset_kind == "character" else models.Environment(
+                    project_id=project_id,
+                    name=proposal.name,
+                    description=proposal.description,
+                    visual_description=proposal.visual_description,
+                    status="active",
+                )
+                db.add(asset)
+                db.flush()
+                created_count += 1
+                created = True
+            else:
+                reused_count += 1
+                created = False
+
+            association_filters = {
+                "story_id": story_id,
+                asset_id_field: asset.id,
+            }
+            association = (
+                db.query(association_model)
+                .filter_by(**association_filters)
+                .first()
+            )
+            if association is None:
+                db.add(
+                    association_model(
+                        story_id=story_id,
+                        project_id=project_id,
+                        **{asset_id_field: asset.id},
+                    )
+                )
+
+            result = next(
+                item for item in results
+                if item["name"].strip().lower() == name and item["id"] is None
+            )
+            result["id"] = asset.id
+            result["created"] = created
+
+    try:
+        character_names = _normalized_names(approval.characters)
+        environment_names = _normalized_names(approval.environments)
+
+        character_results = _build_results(approval.characters, "character")
+        environment_results = _build_results(approval.environments, "environment")
+
+        existing_characters = _fetch_all_pages(get_characters, project_id)
+        existing_environments = _fetch_all_pages(get_environments, project_id)
+
+        _process_asset(
+            approval.characters,
+            existing_characters,
+            models.StoryCharacter,
+            "character_id",
+            "character",
+            character_results,
+            character_names,
+        )
+        _process_asset(
+            approval.environments,
+            existing_environments,
+            models.StoryEnvironment,
+            "environment_id",
+            "environment",
+            environment_results,
+            environment_names,
+        )
+
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Assets could not be approved due to a constraint violation",
+        )
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "story_id": story_id,
+        "project_id": project_id,
+        "characters": character_results,
+        "environments": environment_results,
+        "created_count": created_count,
+        "reused_count": reused_count,
+    }

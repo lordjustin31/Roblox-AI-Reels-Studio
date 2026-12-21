@@ -1,5 +1,5 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, HTTPException, Query, status, UploadFile, File, Form
+from fastapi import FastAPI, Depends, HTTPException, Query, status, UploadFile, File, Form, Response
 from fastapi.responses import JSONResponse, FileResponse
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -1798,3 +1798,42 @@ def remove_environment_association_endpoint(
             ),
         )
     return None
+
+
+@app.post(
+    "/api/stories/{story_id}/assets/approve",
+    response_model=schemas.AssetApprovalResponse,
+    summary="Approve and persist extracted asset proposals for a story",
+    description=(
+        "Processes a batch of approved character and environment proposals "
+        "for a story. Existing project assets with matching names are reused; "
+        "new assets are created only when no match exists. All assets and "
+        "story associations are committed in a single transaction."
+    ),
+    response_description="The approval result with created and reused asset details.",
+)
+def approve_story_assets_endpoint(
+    story_id: int,
+    approval: schemas.AssetApprovalRequest,
+    response: Response,
+    db: Session = Depends(database.get_db),
+):
+    """Approve and persist extracted asset proposals for a story.
+
+    - **story_id**: The unique identifier of the story (from path)
+    - **approval**: The approved asset proposals to create or reuse
+
+    Returns 201 when at least one new asset was created, 200 when all assets
+    were reused or the request contained empty lists. Returns 404 when the
+    story does not exist, 409 for database constraint conflicts, and 422 for
+    duplicate names within the same proposal list.
+    """
+    result = crud.approve_asset_proposals(
+        db=db, story_id=story_id, approval=approval
+    )
+    response.status_code = (
+        status.HTTP_201_CREATED
+        if result["created_count"] > 0
+        else status.HTTP_200_OK
+    )
+    return result

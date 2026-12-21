@@ -509,5 +509,113 @@ class StoryAssetAssociationResponse(BaseModel):
     created: bool
 
 
+# ---------------------------------------------------------------------------
+# Batch Asset Approval Schemas (Milestone 05D-3)
+# ---------------------------------------------------------------------------
+
+class ApprovedCharacterProposal(BaseModel):
+    """A user-approved character proposal ready for asset creation.
+
+    Users may edit name, description, and visual_description before submission.
+    Unexpected fields, including project_id, scene_ids, existing asset IDs,
+    duplicate flags, and status, are rejected.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    name: str = Field(..., min_length=1, max_length=255, description="Character name")
+    description: Optional[str] = Field(None, max_length=2000, description="Character description")
+    visual_description: Optional[str] = Field(
+        None, max_length=2000, description="Visual description for image generation"
+    )
+
+    @field_validator("name")
+    @classmethod
+    def _strip_name(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("name must not be empty after trimming")
+        return v
+
+
+class ApprovedEnvironmentProposal(BaseModel):
+    """A user-approved environment proposal ready for asset creation.
+
+    Users may edit name, description, and visual_description before submission.
+    Unexpected fields, including project_id, scene_ids, existing asset IDs,
+    duplicate flags, and status, are rejected.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    name: str = Field(..., min_length=1, max_length=255, description="Environment name")
+    description: Optional[str] = Field(None, max_length=2000, description="Environment description")
+    visual_description: Optional[str] = Field(
+        None, max_length=2000, description="Visual description for image generation"
+    )
+
+    @field_validator("name")
+    @classmethod
+    def _strip_name(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("name must not be empty after trimming")
+        return v
+
+
+class AssetApprovalRequest(BaseModel):
+    """Request body for batch approval of extracted asset proposals.
+
+    The story ID comes from the endpoint path, not this body. The backend
+    derives project_id from that story and rejects duplicate names within
+    each asset list. Unexpected fields are rejected.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    characters: List[ApprovedCharacterProposal] = Field(
+        default_factory=list,
+        max_length=50,
+        description="Approved character proposals to create or reuse",
+    )
+    environments: List[ApprovedEnvironmentProposal] = Field(
+        default_factory=list,
+        max_length=50,
+        description="Approved environment proposals to create or reuse",
+    )
+
+    @field_validator("characters", "environments")
+    @classmethod
+    def _check_duplicates(cls, v: List) -> List:
+        """Reject duplicate names within the same list."""
+        names = [item.name.strip().lower() for item in v]
+        if len(names) != len(set(names)):
+            raise ValueError("duplicate asset names are not allowed in the same batch")
+        return v
+
+
+class ApprovedAssetResult(BaseModel):
+    """Result for a single approved asset (created or reused)."""
+
+    id: int = Field(..., description="ID of the created or reused asset")
+    name: str = Field(..., description="Asset name")
+    created: bool = Field(..., description="True if newly created, False if reused")
+
+
+class AssetApprovalResponse(BaseModel):
+    """Response returned after processing a batch approval request.
+
+    Includes lists of created and reused assets for both characters and
+    environments, allowing the client to distinguish new from existing assets.
+    """
+
+    story_id: int
+    project_id: int
+    characters: List[ApprovedAssetResult] = Field(default_factory=list)
+    environments: List[ApprovedAssetResult] = Field(default_factory=list)
+    created_count: int = Field(..., description="Total number of newly created assets")
+    reused_count: int = Field(..., description="Total number of reused existing assets")
+
+
 # Resolve forward reference for StoryResponse.scenes
 StoryResponse.model_rebuild()
