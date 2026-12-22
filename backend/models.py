@@ -187,9 +187,23 @@ class Scene(Base):
 
     story = relationship("Story", back_populates="scenes")
 
+    character_associations = relationship(
+        "SceneCharacter",
+        back_populates="scene",
+        cascade="all, delete-orphan",
+        overlaps="scene_associations",
+    )
+    environment_associations = relationship(
+        "SceneEnvironment",
+        back_populates="scene",
+        cascade="all, delete-orphan",
+        overlaps="scene_associations",
+    )
+
     __table_args__ = (
         UniqueConstraint("story_id", "scene_number", name="uq_story_scene_number"),
         UniqueConstraint("story_id", "order_index", name="uq_story_order_index"),
+        UniqueConstraint("id", "story_id", name="uq_scenes_id_story_id"),
     )
 
 
@@ -253,6 +267,12 @@ class Character(Base):
         cascade="all, delete-orphan",
         overlaps="character_associations",
     )
+    scene_associations = relationship(
+        "SceneCharacter",
+        back_populates="character",
+        cascade="all, delete-orphan",
+        overlaps="scene_associations",
+    )
 
     __table_args__ = (
         CheckConstraint(
@@ -303,6 +323,12 @@ class Environment(Base):
         back_populates="environment",
         cascade="all, delete-orphan",
         overlaps="environment_associations",
+    )
+    scene_associations = relationship(
+        "SceneEnvironment",
+        back_populates="environment",
+        cascade="all, delete-orphan",
+        overlaps="scene_associations",
     )
 
     __table_args__ = (
@@ -490,4 +516,77 @@ class StoryEnvironment(Base):
             name="fk_story_environments_environment_project",
         ),
         Index("ix_story_environments_environment_id", "environment_id"),
+    )
+
+class SceneCharacter(Base):
+    """Association between a scene and a character."""
+
+    __tablename__ = "scene_characters"
+
+    scene_id = Column(Integer, nullable=False, primary_key=True)
+    character_id = Column(Integer, nullable=False, primary_key=True)
+    story_id = Column(Integer, nullable=False)
+    project_id = Column(Integer, nullable=False)
+
+    scene = relationship(
+        "Scene",
+        back_populates="character_associations",
+    )
+    character = relationship(
+        "Character",
+        back_populates="scene_associations",
+        overlaps="scene_associations",
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["scene_id", "story_id"],
+            ["scenes.id", "scenes.story_id"],
+            ondelete="CASCADE",
+            name="fk_scene_characters_scene_story",
+        ),
+        ForeignKeyConstraint(
+            ["character_id", "project_id"],
+            ["characters.id", "characters.project_id"],
+            ondelete="CASCADE",
+            name="fk_scene_characters_character_project",
+        ),
+        Index("ix_scene_characters_character_id", "character_id"),
+    )
+
+
+class SceneEnvironment(Base):
+    """Association between a scene and an environment."""
+
+    __tablename__ = "scene_environments"
+
+    scene_id = Column(Integer, nullable=False, primary_key=True)
+    environment_id = Column(Integer, nullable=False, primary_key=True)
+    story_id = Column(Integer, nullable=False)
+    project_id = Column(Integer, nullable=False)
+
+    scene = relationship(
+        "Scene",
+        back_populates="environment_associations",
+    )
+    environment = relationship(
+        "Environment",
+        back_populates="scene_associations",
+        overlaps="scene_associations",
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["scene_id", "story_id"],
+            ["scenes.id", "scenes.story_id"],
+            ondelete="CASCADE",
+            name="fk_scene_environments_scene_story",
+        ),
+        ForeignKeyConstraint(
+            ["environment_id", "project_id"],
+            ["environments.id", "environments.project_id"],
+            ondelete="CASCADE",
+            name="fk_scene_environments_environment_project",
+        ),
+        Index("ix_scene_environments_environment_id", "environment_id"),
     )
