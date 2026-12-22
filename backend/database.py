@@ -44,7 +44,8 @@ def init_db():
     when the schema is already up to date.
     """
     inspector = inspect(engine)
-    if "stories" in inspector.get_table_names():
+    table_names = inspector.get_table_names()
+    if "stories" in table_names:
         existing_indexes = {
             index["name"] for index in inspector.get_indexes("stories")
         }
@@ -61,6 +62,26 @@ def init_db():
                     text(
                         "CREATE UNIQUE INDEX IF NOT EXISTS uq_stories_id_project_id "
                         "ON stories (id, project_id)"
+                    )
+                )
+
+    if "scenes" in table_names:
+        existing_indexes = {
+            index["name"] for index in inspector.get_indexes("scenes")
+        }
+        existing_constraints = {
+            constr["name"]
+            for constr in inspector.get_unique_constraints("scenes")
+        }
+        if (
+            "uq_scenes_id_story_id" not in existing_indexes
+            and "uq_scenes_id_story_id" not in existing_constraints
+        ):
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_scenes_id_story_id "
+                        "ON scenes (id, story_id)"
                     )
                 )
 

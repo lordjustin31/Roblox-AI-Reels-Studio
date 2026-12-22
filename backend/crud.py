@@ -1065,6 +1065,7 @@ def remove_character_association(
 ) -> str:
     """Remove a story–character association without touching the character.
 
+    Also cleans up any scene-level assignments for this character across scenes belonging to this story.
     Returns ``removed``, ``association_not_found``, or ``story_not_found``.
     """
     story = get_story(db, story_id)
@@ -1080,6 +1081,14 @@ def remove_character_association(
     )
     if not association:
         return "association_not_found"
+
+    scene_ids = [s.id for s in story.scenes]
+    if scene_ids:
+        db.query(models.SceneCharacter).filter(
+            models.SceneCharacter.scene_id.in_(scene_ids),
+            models.SceneCharacter.character_id == character_id,
+        ).delete(synchronize_session=False)
+
     db.delete(association)
     db.commit()
     return "removed"
@@ -1103,6 +1112,14 @@ def remove_environment_association(
     )
     if not association:
         return "association_not_found"
+
+    scene_ids = [s.id for s in story.scenes]
+    if scene_ids:
+        db.query(models.SceneEnvironment).filter(
+            models.SceneEnvironment.scene_id.in_(scene_ids),
+            models.SceneEnvironment.environment_id == environment_id,
+        ).delete(synchronize_session=False)
+
     db.delete(association)
     db.commit()
     return "removed"
@@ -1292,3 +1309,238 @@ def approve_asset_proposals(
         "created_count": created_count,
         "reused_count": reused_count,
     }
+
+
+# ---------------------------------------------------------------------------
+# Scene Asset Casting CRUD Operations (Milestone 05E-2B)
+# ---------------------------------------------------------------------------
+
+def get_scene_characters(db: Session, scene_id: int):
+    """Return characters assigned to a scene, or None if the scene is not found."""
+    scene = get_scene(db, scene_id)
+    if not scene:
+        return None
+    return (
+        db.query(models.Character)
+        .join(
+            models.SceneCharacter,
+            models.SceneCharacter.character_id == models.Character.id,
+        )
+        .filter(models.SceneCharacter.scene_id == scene_id)
+        .all()
+    )
+
+def get_scene_environments(db: Session, scene_id: int):
+    """Return environments assigned to a scene, or None if the scene is not found."""
+    scene = get_scene(db, scene_id)
+    if not scene:
+        return None
+    return (
+        db.query(models.Environment)
+        .join(
+            models.SceneEnvironment,
+            models.SceneEnvironment.environment_id == models.Environment.id,
+        )
+        .filter(models.SceneEnvironment.scene_id == scene_id)
+        .all()
+    )
+
+def assign_character_to_scene(
+    db: Session, scene_id: int, character_id: int
+) -> tuple:
+    """Assign a character to a scene.
+
+    Validates that:
+    1. The scene exists.
+    2. The character exists.
+    3. The character belongs to the same project as the scene's parent story.
+    4. The character is already linked to the parent story through StoryCharacter.
+
+    Returns `(association, created)`. Raises StoryAssetAssociationError on failure.
+    """
+    scene = get_scene(db, scene_id)
+    if not scene:
+        raise StoryAssetAssociationError(
+            "scene_not_found", f"Scene with id {scene_id} not found"
+        )
+    character = get_character(db, character_id)
+    if not character:
+        raise StoryAssetAssociationError(
+            "asset_not_found", f"Character with id {character_id} not found"
+        )
+    story = get_story(db, scene.story_id)
+    if character.project_id != story.project_id:
+        raise StoryAssetAssociationError(
+            "cross_project",
+            "Character and scene's project must match",
+        )
+    # Check story-level linkage
+    story_link = (
+        db.query(models.StoryCharacter)
+        .filter(
+            models.StoryCharacter.story_id == scene.story_id,
+            models.StoryCharacter.character_id == character_id,
+        )
+        .first()
+    )
+    if not story_link:
+        raise StoryAssetAssociationError(
+            "not_linked",
+            "Character must be linked to the parent story before assignment to a scene",
+        )
+
+    existing = (
+        db.query(models.SceneCharacter)
+        .filter(
+            models.SceneCharacter.scene_id == scene_id,
+            models.SceneCharacter.character_id == character_id,
+        )
+        .first()
+    )
+    if existing:
+        return existing, False
+
+    association = models.SceneCharacter(
+        scene_id=scene_id,
+        character_id=character_id,
+        story_id=scene.story_id,
+        project_id=story.project_id,
+    )
+    db.add(association)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing_concurrent = (
+            db.query(models.SceneCharacter)
+            .filter(
+                models.SceneCharacter.scene_id == scene_id,
+                models.SceneCharacter.character_id == character_id,
+            )
+            .first()
+        )
+        if existing_concurrent:
+            return existing_concurrent, False
+        raise
+
+    db.refresh(association)
+    return association, True
+
+def assign_environment_to_scene(
+    db: Session, scene_id: int, environment_id: int
+) -> tuple:
+    """Assign an environment to a scene. See assign_character_to_scene."""
+    scene = get_scene(db, scene_id)
+    if not scene:
+        raise StoryAssetAssociationError(
+            "scene_not_found", f"Scene with id {scene_id} not found"
+        )
+    environment = get_environment(db, environment_id)
+    if not environment:
+        raise StoryAssetAssociationError(
+            "asset_not_found", f"Environment with id {environment_id} not found"
+        )
+    story = get_story(db, scene.story_id)
+    if environment.project_id != story.project_id:
+        raise StoryAssetAssociationError(
+            "cross_project",
+            "Environment and scene's project must match",
+        )
+    story_link = (
+        db.query(models.StoryEnvironment)
+        .filter(
+            models.StoryEnvironment.story_id == scene.story_id,
+            models.StoryEnvironment.environment_id == environment_id,
+        )
+        .first()
+    )
+    if not story_link:
+        raise StoryAssetAssociationError(
+            "not_linked",
+            "Environment must be linked to the parent story before assignment to a scene",
+        )
+
+    existing = (
+        db.query(models.SceneEnvironment)
+        .filter(
+            models.SceneEnvironment.scene_id == scene_id,
+            models.SceneEnvironment.environment_id == environment_id,
+        )
+        .first()
+    )
+    if existing:
+        return existing, False
+
+    association = models.SceneEnvironment(
+        scene_id=scene_id,
+        environment_id=environment_id,
+        story_id=scene.story_id,
+        project_id=story.project_id,
+    )
+    db.add(association)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing_concurrent = (
+            db.query(models.SceneEnvironment)
+            .filter(
+                models.SceneEnvironment.scene_id == scene_id,
+                models.SceneEnvironment.environment_id == environment_id,
+            )
+            .first()
+        )
+        if existing_concurrent:
+            return existing_concurrent, False
+        raise
+
+    db.refresh(association)
+    return association, True
+
+def remove_character_from_scene(
+    db: Session, scene_id: int, character_id: int
+) -> str:
+    """Remove character assignment from a scene.
+
+    Returns `removed`, `association_not_found`, or `scene_not_found`.
+    """
+    scene = get_scene(db, scene_id)
+    if not scene:
+        return "scene_not_found"
+    association = (
+        db.query(models.SceneCharacter)
+        .filter(
+            models.SceneCharacter.scene_id == scene_id,
+            models.SceneCharacter.character_id == character_id,
+        )
+        .first()
+    )
+    if not association:
+        return "association_not_found"
+    db.delete(association)
+    db.commit()
+    return "removed"
+
+def remove_environment_from_scene(
+    db: Session, scene_id: int, environment_id: int
+) -> str:
+    """Remove environment assignment from a scene.
+
+    Returns `removed`, `association_not_found`, or `scene_not_found`.
+    """
+    scene = get_scene(db, scene_id)
+    if not scene:
+        return "scene_not_found"
+    association = (
+        db.query(models.SceneEnvironment)
+        .filter(
+            models.SceneEnvironment.scene_id == scene_id,
+            models.SceneEnvironment.environment_id == environment_id,
+        )
+        .first()
+    )
+    if not association:
+        return "association_not_found"
+    db.delete(association)
+    db.commit()
+    return "removed"

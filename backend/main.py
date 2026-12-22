@@ -1837,3 +1837,206 @@ def approve_story_assets_endpoint(
         else status.HTTP_200_OK
     )
     return result
+
+
+# ---------------------------------------------------------------------------
+# Scene Asset Casting Endpoints (Milestone 05E-2B)
+# ---------------------------------------------------------------------------
+
+def _scene_association_http_error(exc) -> HTTPException:
+    """Map a scene casting CRUD error to an HTTPException."""
+    if exc.code == "cross_project":
+        return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message)
+    if exc.code == "not_linked":
+        return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.message)
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=exc.message)
+
+
+@app.get(
+    "/api/scenes/{scene_id}/characters",
+    response_model=List[schemas.CharacterResponse],
+    summary="List characters assigned to a scene",
+)
+def list_scene_characters_endpoint(
+    scene_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Return the characters assigned to a scene.
+
+    - **scene_id**: The unique identifier of the scene
+    """
+    characters = crud.get_scene_characters(db=db, scene_id=scene_id)
+    if characters is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Scene with id {scene_id} not found",
+        )
+    return characters
+
+
+@app.post(
+    "/api/scenes/{scene_id}/characters",
+    response_model=schemas.SceneAssetAssociationResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Assign a character to a scene",
+)
+def assign_character_to_scene_endpoint(
+    scene_id: int,
+    link: schemas.SceneCharacterLink,
+    db: Session = Depends(database.get_db),
+):
+    """Assign an existing approved character to a scene.
+
+    - **scene_id**: The unique identifier of the scene
+    - **character_id**: ID of the character to assign (must exist, belong to the
+      same project, and already be linked to the parent story)
+
+    Returns 201 when a new assignment is created, 200 when the assignment
+    already exists (idempotent). Returns 404 when the scene or character is missing,
+    and 409 when cross-project or unlinked.
+    """
+    try:
+        association, created = crud.assign_character_to_scene(
+            db=db, scene_id=scene_id, character_id=link.character_id
+        )
+    except crud.StoryAssetAssociationError as exc:
+        raise _scene_association_http_error(exc)
+    status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "scene_id": association.scene_id,
+            "story_id": association.story_id,
+            "project_id": association.project_id,
+            "created": created,
+        },
+    )
+
+
+@app.delete(
+    "/api/scenes/{scene_id}/characters/{character_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Remove a character assignment from a scene",
+)
+def remove_character_assignment_endpoint(
+    scene_id: int,
+    character_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Remove the assignment between a scene and a character.
+
+    The character itself is NOT deleted. Returns 404 when the scene or the
+    assignment does not exist.
+    """
+    result = crud.remove_character_from_scene(
+        db=db, scene_id=scene_id, character_id=character_id
+    )
+    if result == "scene_not_found":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Scene with id {scene_id} not found",
+        )
+    if result == "association_not_found":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Assignment between scene {scene_id} and character "
+                f"{character_id} not found"
+            ),
+        )
+    return None
+
+
+@app.get(
+    "/api/scenes/{scene_id}/environments",
+    response_model=List[schemas.EnvironmentResponse],
+    summary="List environments assigned to a scene",
+)
+def list_scene_environments_endpoint(
+    scene_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Return the environments assigned to a scene.
+
+    - **scene_id**: The unique identifier of the scene
+    """
+    environments = crud.get_scene_environments(db=db, scene_id=scene_id)
+    if environments is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Scene with id {scene_id} not found",
+        )
+    return environments
+
+
+@app.post(
+    "/api/scenes/{scene_id}/environments",
+    response_model=schemas.SceneAssetAssociationResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Assign an environment to a scene",
+)
+def assign_environment_to_scene_endpoint(
+    scene_id: int,
+    link: schemas.SceneEnvironmentLink,
+    db: Session = Depends(database.get_db),
+):
+    """Assign an existing approved environment to a scene.
+
+    - **scene_id**: The unique identifier of the scene
+    - **environment_id**: ID of the environment to assign (must exist, belong to the
+      same project, and already be linked to the parent story)
+
+    Returns 201 when a new assignment is created, 200 when the assignment
+    already exists (idempotent). Returns 404 when the scene or environment is missing,
+    and 409 when cross-project or unlinked.
+    """
+    try:
+        association, created = crud.assign_environment_to_scene(
+            db=db, scene_id=scene_id, environment_id=link.environment_id
+        )
+    except crud.StoryAssetAssociationError as exc:
+        raise _scene_association_http_error(exc)
+    status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "scene_id": association.scene_id,
+            "story_id": association.story_id,
+            "project_id": association.project_id,
+            "created": created,
+        },
+    )
+
+
+@app.delete(
+    "/api/scenes/{scene_id}/environments/{environment_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Remove an environment assignment from a scene",
+)
+def remove_environment_assignment_endpoint(
+    scene_id: int,
+    environment_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Remove the assignment between a scene and an environment.
+
+    The environment itself is NOT deleted. Returns 404 when the scene or the
+    assignment does not exist.
+    """
+    result = crud.remove_environment_from_scene(
+        db=db, scene_id=scene_id, environment_id=environment_id
+    )
+    if result == "scene_not_found":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Scene with id {scene_id} not found",
+        )
+    if result == "association_not_found":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"Assignment between scene {scene_id} and environment "
+                f"{environment_id} not found"
+            ),
+        )
+    return None

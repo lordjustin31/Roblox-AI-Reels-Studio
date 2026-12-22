@@ -619,3 +619,23 @@ class AssetApprovalResponse(BaseModel):
 
 # Resolve forward reference for StoryResponse.scenes
 StoryResponse.model_rebuild()
+
+
+# ---------------------------------------------------------------------------
+# Scene Asset Casting Schemas (Milestone 05E-2B)
+# ---------------------------------------------------------------------------
+
+class SceneCharacterLink(BaseModel):
+    """Request body for assigning a character to a scene."""
+    character_id: int = Field(..., description="ID of the character to assign")
+
+class SceneEnvironmentLink(BaseModel):
+    """Request body for assigning an environment to a scene."""
+    environment_id: int = Field(..., description="ID of the environment to assign")
+
+class SceneAssetAssociationResponse(BaseModel):
+    """Response returned after assigning (or confirming) a scene-asset association."""
+    scene_id: int
+    story_id: int
+    project_id: int
+    created: bool
