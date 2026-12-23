@@ -257,3 +257,14 @@ backend/*.db-shm
 
 # Uploaded/generated reference image binaries (Milestone 05C)
 backend/uploads/
+
+# Temporary patch/utility scripts & test databases
+backend/apply_patch.py
+backend/check_main.py
+backend/do_patch.py
+backend/patch_crud.py
+backend/patch_crud_concurrency.py
+backend/patch_crud_correct.py
+backend/patch_script.py
+test_casting_lifecycle.db
+

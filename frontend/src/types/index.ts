@@ -173,6 +173,14 @@ export interface SceneReorderRequest {
   scene_ids: number[];
 }
 
+export interface SceneCharacterLink {
+  character_id: number;
+}
+
+export interface SceneEnvironmentLink {
+  environment_id: number;
+}
+
 // ---------------------------------------------------------------------------
 // AI story generation types (matching backend ai/story_generator.py)
 // ---------------------------------------------------------------------------

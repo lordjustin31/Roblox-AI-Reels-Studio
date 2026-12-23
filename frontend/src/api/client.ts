@@ -22,6 +22,8 @@ import type {
   SceneResponse,
   SceneListResponse,
   SceneReorderRequest,
+  SceneCharacterLink,
+  SceneEnvironmentLink,
   StoryGenerationRequest,
   StoryGenerationResponse,
   StorySaveRequest,
@@ -292,6 +294,60 @@ export async function reorderScenes(
   payload: SceneReorderRequest
 ): Promise<SceneResponse[]> {
   return post<SceneResponse[]>(`${API_CONFIG.ENDPOINTS.SCENES}/reorder`, payload);
+}
+
+/**
+  * Fetch characters assigned to a scene.
+  */
+export async function fetchSceneCharacters(sceneId: number): Promise<Character[]> {
+  return get<Character[]>(API_CONFIG.ENDPOINTS.SCENE_CHARACTERS(sceneId));
+}
+
+/**
+  * Assign a character to a scene.
+  */
+export async function assignCharacterToScene(
+  sceneId: number,
+  link: SceneCharacterLink
+): Promise<Character> {
+  return post<Character>(API_CONFIG.ENDPOINTS.SCENE_CHARACTERS(sceneId), link);
+}
+
+/**
+  * Remove a character assignment from a scene.
+  */
+export async function removeCharacterAssignment(
+  sceneId: number,
+  characterId: number
+): Promise<void> {
+  return del<void>(API_CONFIG.ENDPOINTS.SCENE_CHARACTER_DETAIL(sceneId, characterId));
+}
+
+/**
+  * Fetch environments assigned to a scene.
+  */
+export async function fetchSceneEnvironments(sceneId: number): Promise<Environment[]> {
+  return get<Environment[]>(API_CONFIG.ENDPOINTS.SCENE_ENVIRONMENTS(sceneId));
+}
+
+/**
+  * Assign an environment to a scene.
+  */
+export async function assignEnvironmentToScene(
+  sceneId: number,
+  link: SceneEnvironmentLink
+): Promise<Environment> {
+  return post<Environment>(API_CONFIG.ENDPOINTS.SCENE_ENVIRONMENTS(sceneId), link);
+}
+
+/**
+  * Remove an environment assignment from a scene.
+  */
+export async function removeEnvironmentAssignment(
+  sceneId: number,
+  environmentId: number
+): Promise<void> {
+  return del<void>(API_CONFIG.ENDPOINTS.SCENE_ENVIRONMENT_DETAIL(sceneId, environmentId));
 }
 
 // ---------------------------------------------------------------------------
