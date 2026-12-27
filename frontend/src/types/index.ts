@@ -357,6 +357,12 @@ export interface SceneKeyframeListResponse {
   total: number;
 }
 
+export interface SceneKeyframeGenerateResponse {
+  keyframe: SceneKeyframeResponse;
+  prompt_used: string;
+  provider: string;
+}
+
 export interface WorkflowStage {
   id: string;
   title: string;

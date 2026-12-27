@@ -5,6 +5,7 @@ import type {
   Character,
   Environment,
   SceneKeyframeResponse,
+
   ApiErrorBody,
 } from '@/types';
 import {
@@ -13,6 +14,8 @@ import {
   updateScene,
   reorderScenes,
   fetchStoryCharacters,
+   generateSceneKeyframe,
+
   fetchStoryEnvironments,
   fetchSceneKeyframes,
   uploadSceneKeyframe,
@@ -45,6 +48,10 @@ export function Storyboard() {
   const [sceneKeyframes, setSceneKeyframes] = useState<
     Record<number, SceneKeyframeResponse[]>
   >({});
+   const [generatingKeyframe, setGeneratingKeyframe] = useState<
+     Record<number, boolean>
+   >({});
+
   const [loadingKeyframes, setLoadingKeyframes] = useState<
     Record<number, boolean>
   >({});
@@ -168,6 +175,29 @@ export function Storyboard() {
       );
     } finally {
       setUploadingKeyframe((prev) => ({ ...prev, [sceneId]: false }));
+    }
+  };
+
+  const handleGenerateKeyframe = async (sceneId: number): Promise<void> => {
+    if (generatingKeyframe[sceneId]) return; // prevent duplicate requests
+    setGeneratingKeyframe((prev) => ({ ...prev, [sceneId]: true }));
+    setKeyframeError(null);
+    try {
+      const result = await generateSceneKeyframe(sceneId);
+      setSceneKeyframes((prev) => ({
+        ...prev,
+        [sceneId]: [...(prev[sceneId] ?? []), result.keyframe],
+      }));
+      setKeyframeSuccess('Keyframe v' + result.keyframe.version + ' generated via ' + result.provider + '.');
+      setTimeout(() => setKeyframeSuccess(null), 4000);
+    } catch (err) {
+      setKeyframeError(
+        err instanceof ApiError
+          ? 'Generate failed: ' + ((err.body as ApiErrorBody)?.detail || err.status)
+          : 'Generate failed'
+      );
+    } finally {
+      setGeneratingKeyframe((prev) => ({ ...prev, [sceneId]: false }));
     }
   };
 
@@ -570,11 +600,19 @@ export function Storyboard() {
                                         </div>
                                       ))}
                                     </div>
-                                    <div style={{ marginTop: 12 }}>
+                                    <div style={{ marginTop: 12, display: 'flex', gap: 12, alignItems: 'center' }}>
                                       <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 13, color: '#c084fc', marginTop: 8 }}>
                                         <input type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => { if (e.target.files?.[0]) handleUploadKeyframe(scene.id, e.target.files[0]); }} />
                                         <span>+ Add Keyframe</span>
                                       </label>
+                                      <button
+                                        type="button"
+                                        disabled={generatingKeyframe[scene.id]}
+                                        onClick={() => handleGenerateKeyframe(scene.id)}
+                                        style={{ fontSize: 13, color: '#c084fc', background: 'transparent', border: '1px solid #c084fc', borderRadius: 4, padding: '6px 12px', cursor: generatingKeyframe[scene.id] ? 'not-allowed' : 'pointer', marginTop: 8 }}
+                                      >
+                                        {generatingKeyframe[scene.id] ? 'Generating...' : 'Generate Keyframe'}
+                                      </button>
                                     </div>
                                     {uploadingKeyframe[scene.id] && (
                                       <div className="empty-state" style={{ padding: 16 }}>

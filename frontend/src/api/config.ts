@@ -32,6 +32,7 @@ export const API_CONFIG = {
     SCENE_KEYFRAME_PRIMARY: (keyframeId: number) => `/api/scene-keyframes/${keyframeId}/primary`,
     SCENE_KEYFRAME_DELETE: (keyframeId: number) => `/api/scene-keyframes/${keyframeId}`,
     SCENE_KEYFRAME_FILE: (keyframeId: number) => `/api/scene-keyframes/${keyframeId}/file`,
+     SCENE_KEYFRAME_GENERATE: (sceneId: number) => `/api/scenes/${sceneId}/keyframes/generate`,
   } as const,
 };
 

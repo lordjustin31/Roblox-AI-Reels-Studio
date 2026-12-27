@@ -34,6 +34,8 @@ import type {
   AssetApprovalResponse,
   SceneKeyframeResponse,
   SceneKeyframeListResponse,
+   SceneKeyframeGenerateResponse,
+
 } from '@/types';
 
 export class ApiError extends Error {
@@ -515,4 +517,17 @@ export function keyframeFileUrl(keyframeId: number): string {
   return `${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.SCENE_KEYFRAME_FILE(
     keyframeId
   )}`;
+}
+
+/**
+ * Generate a keyframe image for a scene via the AI provider.
+ * Returns the created keyframe record, the prompt used, and the provider name.
+ */
+export async function generateSceneKeyframe(
+  sceneId: number,
+): Promise<SceneKeyframeGenerateResponse> {
+  return post<SceneKeyframeGenerateResponse>(
+    API_CONFIG.ENDPOINTS.SCENE_KEYFRAME_GENERATE(sceneId),
+    {}
+  );
 }
