@@ -7,12 +7,26 @@ without hardcoding absolute paths.
 
 import os
 from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy.engine import URL
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 
 # Database file lives in the backend directory, relative to this file.
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
-DATABASE_URL = f"sqlite:///{os.path.join(BACKEND_DIR, 'reels_studio.db')}"
+
+# Allow overriding the database path via the DATABASE_PATH environment variable.
+# This is useful for isolated integration testing without touching the real database.
+# When unset, defaults to the existing backend/reels_studio.db file.
+_db_path = os.environ.get("DATABASE_PATH")
+if _db_path:
+    DATABASE_PATH = os.path.abspath(_db_path)
+else:
+    DATABASE_PATH = os.path.join(BACKEND_DIR, "reels_studio.db")
+
+# Use URL.create() for Windows-safe SQLite URL construction. This avoids
+# issues with backslashes and drive letters that can occur with plain string
+# interpolation (e.g. "C:\Users\...\reels_studio.db").
+DATABASE_URL = URL.create(drivername="sqlite", database=DATABASE_PATH)
 
 engine = create_engine(
     DATABASE_URL,
