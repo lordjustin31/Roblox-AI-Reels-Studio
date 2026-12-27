@@ -70,6 +70,11 @@ import config  # noqa: E402
 
 config.settings.asset_storage_root = _TEST_ASSET_ROOT.resolve()
 
+# Patch image settings to force mock provider and prevent live API calls.
+# This is a module-level patch; individual tests may override via monkeypatch.
+import ai.image_config  # noqa: E402
+ai.image_config.image_settings.provider = "mock"
+ai.image_config.image_settings.openai_api_key = ""
 
 # ---------------------------------------------------------------------------
 # 5. Pytest fixtures

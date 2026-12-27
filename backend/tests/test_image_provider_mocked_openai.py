@@ -48,9 +48,9 @@ def _set_openai_env(monkeypatch, api_key: str = "sk-test1234567890abcdef", model
     monkeypatch.setenv("IMAGE_PROVIDER", "openai")
     monkeypatch.setenv("OPENAI_API_KEY", api_key)
     monkeypatch.setenv("OPENAI_IMAGE_MODEL", model)
-    image_settings.provider = "openai"
-    image_settings.openai_api_key = api_key
-    image_settings.openai_model = model
+    monkeypatch.setattr(image_settings, "provider", "openai")
+    monkeypatch.setattr(image_settings, "openai_api_key", api_key)
+    monkeypatch.setattr(image_settings, "openai_model", model)
 
 
 # ---------------------------------------------------------------------------
@@ -60,8 +60,8 @@ def _set_openai_env(monkeypatch, api_key: str = "sk-test1234567890abcdef", model
 def test_get_image_provider_defaults_to_mock(monkeypatch):
     """IMAGE_PROVIDER unset/empty yields MockImageProvider (safe default)."""
     monkeypatch.setenv("IMAGE_PROVIDER", "")
-    image_settings.provider = "mock"
-    image_settings.openai_api_key = ""
+    monkeypatch.setattr(image_settings, "provider", "mock")
+    monkeypatch.setattr(image_settings, "openai_api_key", "")
     assert isinstance(get_image_provider(), MockImageProvider)
 
 
@@ -74,9 +74,9 @@ def test_get_image_provider_selects_openai_when_configured(monkeypatch):
 def test_openai_provider_missing_api_key_raises(monkeypatch):
     """OpenAI provider without a key raises ImageProviderError on generate."""
     monkeypatch.setenv("IMAGE_PROVIDER", "openai")
-    image_settings.provider = "openai"
-    image_settings.openai_api_key = ""
-    image_settings.openai_model = "gpt-image-2.6-flare"
+    monkeypatch.setattr(image_settings, "provider", "openai")
+    monkeypatch.setattr(image_settings, "openai_api_key", "")
+    monkeypatch.setattr(image_settings, "openai_model", "gpt-image-2.6-flare")
     provider = OpenAIImageProvider()
     import asyncio
     with pytest.raises(ImageProviderError, match="OPENAI_API_KEY is not configured"):
@@ -86,8 +86,8 @@ def test_openai_provider_missing_api_key_raises(monkeypatch):
 def test_openai_provider_invalid_provider_not_usable(monkeypatch):
     """An unknown provider name is not configured."""
     monkeypatch.setenv("IMAGE_PROVIDER", "bogus")
-    image_settings.provider = "bogus"
-    image_settings.openai_api_key = ""
+    monkeypatch.setattr(image_settings, "provider", "bogus")
+    monkeypatch.setattr(image_settings, "openai_api_key", "")
     assert not image_settings.is_configured
 
 
