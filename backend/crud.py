@@ -426,6 +426,152 @@ def save_generated_story(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to save story due to a database error",
         )
+
+
+# ---------------------------------------------------------------------------
+# Scene Keyframe CRUD (Milestone 05F-1)
+# ---------------------------------------------------------------------------
+
+def get_scene_keyframe(db: Session, keyframe_id: int) -> Optional[models.SceneKeyframe]:
+    """Retrieve a single keyframe by its ID."""
+    return (
+        db.query(models.SceneKeyframe)
+        .filter(models.SceneKeyframe.id == keyframe_id)
+        .first()
+    )
+
+
+def get_scene_keyframes(
+    db: Session,
+    scene_id: int,
+    skip: int = 0,
+    limit: int = 100,
+) -> List[models.SceneKeyframe]:
+    """List a scene's keyframes ordered by version."""
+    return (
+        db.query(models.SceneKeyframe)
+        .filter(models.SceneKeyframe.scene_id == scene_id)
+        .order_by(models.SceneKeyframe.version)
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+
+
+def count_scene_keyframes(db: Session, scene_id: int) -> int:
+    """Return the count of keyframes for a scene."""
+    return (
+        db.query(models.SceneKeyframe)
+        .filter(models.SceneKeyframe.scene_id == scene_id)
+        .count()
+    )
+
+
+def create_scene_keyframe_upload(
+    db: Session,
+    scene_id: int,
+    file_path: str,
+    is_primary: bool = False,
+) -> models.SceneKeyframe:
+    """Create a new keyframe version for a scene.
+
+    Raises IntegrityError if the scene does not exist or a constraint fails.
+    When ``is_primary`` is True, clears the previous primary and flushes first.
+    """
+    try:
+        if is_primary:
+            current = (
+                db.query(models.SceneKeyframe)
+                .filter(
+                    models.SceneKeyframe.scene_id == scene_id,
+                    models.SceneKeyframe.is_primary.is_(True),
+                )
+                .first()
+            )
+            if current is not None:
+                current.is_primary = False
+                db.flush()
+
+        db_keyframe = models.SceneKeyframe(
+            scene_id=scene_id,
+            version=_next_keyframe_version(db, scene_id),
+            file_path=file_path,
+            is_primary=is_primary,
+        )
+        db.add(db_keyframe)
+        db.commit()
+        db.refresh(db_keyframe)
+        return db_keyframe
+    except IntegrityError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def set_primary_scene_keyframe(
+    db: Session, keyframe_id: int
+) -> Optional[models.SceneKeyframe]:
+    """Set a keyframe as primary for its scene, demoting any previous primary.
+
+    Returns None if the keyframe is not found.
+    """
+    keyframe = get_scene_keyframe(db, keyframe_id)
+    if not keyframe:
+        return None
+
+    try:
+        if not keyframe.is_primary:
+            current = (
+                db.query(models.SceneKeyframe)
+                .filter(
+                    models.SceneKeyframe.scene_id == keyframe.scene_id,
+                    models.SceneKeyframe.is_primary.is_(True),
+                )
+                .first()
+            )
+            if current is not None:
+                current.is_primary = False
+                db.flush()
+
+            keyframe.is_primary = True
+
+        db.commit()
+        db.refresh(keyframe)
+        return keyframe
+    except IntegrityError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def delete_scene_keyframe(db: Session, keyframe_id: int) -> bool:
+    """Delete a keyframe by ID. Returns True if deleted, False if missing.
+
+    Only the database row is removed; the caller is responsible for deleting
+    the associated image file from storage.
+    """
+    db_keyframe = get_scene_keyframe(db, keyframe_id)
+    if not db_keyframe:
+        return False
+
+    db.delete(db_keyframe)
+    db.commit()
+    return True
+
+
+def _next_keyframe_version(db: Session, scene_id: int) -> int:
+    """Return the next positive version for a scene's keyframes (server-side)."""
+    max_version = (
+        db.query(models.SceneKeyframe.version)
+        .filter(models.SceneKeyframe.scene_id == scene_id)
+        .order_by(models.SceneKeyframe.version.desc())
+        .first()
+    )
+    return (max_version[0] if max_version else 0) + 1
 # ---------------------------------------------------------------------------
 # Character & Environment CRUD (Milestone 05B)
 #
@@ -1024,10 +1170,39 @@ def associate_environment_to_story(
 
 
 
+def get_scene_characters(db: Session, scene_id: int):
+    """Return characters assigned to a scene, or empty list if scene missing."""
+    scene = get_scene(db, scene_id)
+    if not scene:
+        return []
+    return (
+        db.query(models.Character)
+        .join(
+            models.SceneCharacter,
+            models.SceneCharacter.character_id == models.Character.id,
+        )
+        .filter(models.SceneCharacter.scene_id == scene_id)
+        .order_by(models.Character.id)
+        .all()
+    )
+
+
 def get_story_characters(db: Session, story_id: int):
     """Return characters associated with a story, or None if the story is
     missing."""
     story = get_story(db, story_id)
+    if not story:
+        return None
+    return (
+        db.query(models.Character)
+        .join(
+            models.StoryCharacter,
+            models.StoryCharacter.character_id == models.Character.id,
+        )
+        .filter(models.StoryCharacter.story_id == story_id)
+        .order_by(models.Character.id)
+        .all()
+    )
     if not story:
         return None
     return (
@@ -1544,3 +1719,202 @@ def remove_environment_from_scene(
     db.delete(association)
     db.commit()
     return "removed"
+
+
+# ---------------------------------------------------------------------------
+# Scene Keyframe CRUD (Milestone 05F-1)
+# ---------------------------------------------------------------------------
+# A SceneKeyframe is an image version for a scene. Each scene may have
+# multiple keyframes with unique version numbers, and at most one primary
+# keyframe per scene (enforced by a partial unique index).
+
+
+def get_scene_keyframe(db, keyframe_id: int):
+    """Retrieve a single scene keyframe by its ID."""
+    return (
+        db.query(models.SceneKeyframe)
+        .filter(models.SceneKeyframe.id == keyframe_id)
+        .first()
+    )
+
+
+def get_scene_keyframes(db, scene_id: int, skip: int = 0, limit: int = 100):
+    """List keyframes belonging to a scene, ordered by version."""
+    return (
+        db.query(models.SceneKeyframe)
+        .filter(models.SceneKeyframe.scene_id == scene_id)
+        .order_by(models.SceneKeyframe.version)
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+
+
+def count_scene_keyframes(db, scene_id: int) -> int:
+    """Return the count of keyframes for a scene."""
+    return (
+        db.query(models.SceneKeyframe)
+        .filter(models.SceneKeyframe.scene_id == scene_id)
+        .count()
+    )
+
+
+def _next_keyframe_version(db, scene_id: int) -> int:
+    """Return the next positive version for a scene's keyframes (server-side)."""
+    max_version = (
+        db.query(models.SceneKeyframe.version)
+        .filter(models.SceneKeyframe.scene_id == scene_id)
+        .order_by(models.SceneKeyframe.version.desc())
+        .first()
+    )
+    return (max_version[0] if max_version else 0) + 1
+
+
+def _clear_scene_primary(db, scene_id: int) -> None:
+    """Clear the current primary keyframe for a scene, if any, and flush.
+
+    Must be flushed before a different keyframe is marked primary so the
+    partial unique index is never violated, even briefly.
+    """
+    current = (
+        db.query(models.SceneKeyframe)
+        .filter(
+            models.SceneKeyframe.scene_id == scene_id,
+            models.SceneKeyframe.is_primary.is_(True),
+        )
+        .first()
+    )
+    if current is not None:
+        current.is_primary = False
+        db.flush()
+
+
+def create_scene_keyframe(
+    db,
+    scene_id: int,
+    keyframe: schemas.SceneKeyframeCreate,
+) -> models.SceneKeyframe:
+    """Create a new keyframe version for a scene.
+
+    When ``is_primary`` is True, the previous primary is cleared and flushed
+    first, then the new row is inserted, all in one transaction.
+
+    Raises IntegrityError if the parent scene is missing, the version already
+    exists, or a check constraint fails. The session is rolled back.
+    """
+    try:
+        if keyframe.is_primary:
+            _clear_scene_primary(db, scene_id)
+
+        db_keyframe = models.SceneKeyframe(
+            scene_id=scene_id,
+            version=keyframe.version,
+            file_path=keyframe.file_path,
+            is_primary=keyframe.is_primary,
+        )
+        db.add(db_keyframe)
+        db.commit()
+        db.refresh(db_keyframe)
+        return db_keyframe
+    except IntegrityError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def create_scene_keyframe_upload(
+    db,
+    scene_id: int,
+    file_path: str,
+    is_primary: bool = False,
+) -> models.SceneKeyframe:
+    """Create a keyframe with a server-assigned version for an uploaded image.
+
+    The version is assigned server-side as the next positive integer.
+    """
+    version = _next_keyframe_version(db, scene_id)
+    return create_scene_keyframe(
+        db=db,
+        scene_id=scene_id,
+        keyframe=schemas.SceneKeyframeCreate(
+            version=version, file_path=file_path, is_primary=is_primary
+        ),
+    )
+
+
+def update_scene_keyframe(
+    db,
+    keyframe_id: int,
+    keyframe_update: schemas.SceneKeyframeUpdate,
+) -> Optional[models.SceneKeyframe]:
+    """Update a scene keyframe. Only provided fields are modified.
+
+    Promoting a non-primary keyframe clears the previous primary and flushes
+    before the target is set. Returns None if the keyframe is not found.
+    """
+    db_keyframe = get_scene_keyframe(db, keyframe_id)
+    if not db_keyframe:
+        return None
+
+    update_data = keyframe_update.model_dump(exclude_unset=True)
+    promoting = update_data.get("is_primary") is True and not db_keyframe.is_primary
+
+    try:
+        if promoting:
+            _clear_scene_primary(db, db_keyframe.scene_id)
+
+        for field, value in update_data.items():
+            setattr(db_keyframe, field, value)
+
+        db.commit()
+        db.refresh(db_keyframe)
+        return db_keyframe
+    except IntegrityError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def set_primary_scene_keyframe(
+    db,
+    keyframe_id: int,
+) -> Optional[models.SceneKeyframe]:
+    """Set a keyframe as primary for its scene.
+
+    The previous primary (if any) is cleared and flushed first so the
+    partial unique index is never violated. Returns None if not found.
+    """
+    db_keyframe = get_scene_keyframe(db, keyframe_id)
+    if not db_keyframe:
+        return None
+
+    if db_keyframe.is_primary:
+        return db_keyframe
+
+    try:
+        _clear_scene_primary(db, db_keyframe.scene_id)
+        db_keyframe.is_primary = True
+        db.commit()
+        db.refresh(db_keyframe)
+        return db_keyframe
+    except IntegrityError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def delete_scene_keyframe(db, keyframe_id: int) -> bool:
+    """Delete a scene keyframe by ID. Returns True if deleted, False if missing."""
+    db_keyframe = get_scene_keyframe(db, keyframe_id)
+    if not db_keyframe:
+        return False
+
+    db.delete(db_keyframe)
+    db.commit()
+    return True

@@ -25,6 +25,9 @@ try:
         AssetExtractionResponse,
         extract_assets,
     )
+    from .ai.image_config import image_settings
+    from .ai.image_provider import get_image_provider, ImageProviderError
+    from .ai.prompt_builder import build_scene_keyframe_prompt, collect_reference_images
 except ImportError:
     import models, schemas, crud, database, storage, storage_audit, config
     from ai import (
@@ -43,6 +46,9 @@ except ImportError:
         AssetExtractionResponse,
         extract_assets,
     )
+    from ai.image_config import image_settings
+    from ai.image_provider import get_image_provider, ImageProviderError
+    from ai.prompt_builder import build_scene_keyframe_prompt, collect_reference_images
 
 
 @asynccontextmanager
@@ -2040,3 +2046,356 @@ def remove_environment_assignment_endpoint(
             ),
         )
     return None
+
+
+# ---------------------------------------------------------------------------
+# Scene Keyframe Endpoints (Milestone 05F-1)
+# ---------------------------------------------------------------------------
+
+@app.post(
+    "/api/scenes/{scene_id}/keyframes/upload",
+    response_model=schemas.SceneKeyframeResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload a keyframe image for a scene",
+)
+async def upload_scene_keyframe_endpoint(
+    scene_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(database.get_db),
+):
+    """Upload a keyframe image for a scene.
+
+    - **scene_id**: ID of the parent scene (must exist)
+    - **file**: Image file (PNG/JPEG/WebP, max ``max_upload_bytes``)
+
+    The server assigns the next version number and stores the image under
+    ``backend/uploads/project_{project_id}/keyframes/scene_{scene_id}/``.
+    """
+    scene = crud.get_scene(db=db, scene_id=scene_id)
+    if not scene:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Scene with id {scene_id} not found",
+        )
+
+    file_bytes = await _read_upload_with_limit(file)
+    try:
+        ext, _mime = storage.validate_image_bytes(file_bytes)
+        project_id = scene.story.project_id if scene.story else 0
+        relative_path = storage.build_relative_path(
+            project_id=project_id,
+            asset_type=storage.ASSET_KEYFRAME,
+            asset_id=scene_id,
+            version=_next_keyframe_version_for_endpoint(db, scene_id),
+            extension=ext,
+        )
+        storage.save_image(file_bytes, relative_path)
+
+        try:
+            keyframe = crud.create_scene_keyframe_upload(
+                db=db,
+                scene_id=scene_id,
+                file_path=relative_path,
+                is_primary=False,
+            )
+            return keyframe
+        except Exception:
+            db.rollback()
+            try:
+                storage.delete_file(relative_path)
+            except Exception:
+                pass
+            raise
+    except storage.InvalidImageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except storage.StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Keyframe could not be created due to a version conflict",
+        )
+
+
+@app.post(
+    "/api/scenes/{scene_id}/keyframes/generate",
+    response_model=schemas.SceneKeyframeGenerateResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Generate a scene keyframe via image AI",
+    description=(
+        "Builds a scene-grounded prompt from the scene description, assigned "
+        "characters, environment, and optional reference images, then generates "
+        "a keyframe image using the configured image provider (mock by default). "
+        "Reuses the existing keyframe storage, versioning, and primary-selection "
+        "logic. The image is stored under project_X/keyframes/scene_Y/. "
+        "Manual uploads remain fully supported."
+    ),
+)
+async def generate_scene_keyframe_endpoint(
+    scene_id: int,
+    request: schemas.SceneKeyframeGenerateRequest,
+    db: Session = Depends(database.get_db),
+):
+    """Generate a scene keyframe via image AI.
+
+    - **scene_id**: ID of the parent scene (must exist)
+    - **prompt_override**: Optional custom prompt replacing the auto-built one
+    - **use_reference_images**: Whether to include character/environment
+      reference images (default: True)
+    - **size**: Image size: 1024x1024, 1024x1536, or 1536x1024 (default: 1024x1536)
+
+    Returns the created keyframe record, the prompt used, and the provider name.
+    """
+    scene = crud.get_scene(db=db, scene_id=scene_id)
+    if not scene:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Scene with id {scene_id} not found",
+        )
+
+    project_id = scene.story.project_id if scene.story else 0
+
+    # Fetch assigned characters and environment for prompt context and references.
+    characters = crud.get_scene_characters(db, scene_id=scene_id) or []
+    environments = crud.get_story_environments(db, story_id=scene.story_id) if scene.story else []
+    environment = environments[0] if environments else None
+
+    # Build prompt
+    if request.prompt_override:
+        prompt = request.prompt_override
+    else:
+        prompt = build_scene_keyframe_prompt(
+            scene=scene,
+            characters=characters,
+            environment=environment,
+        )
+
+    # Collect reference images if requested
+    reference_images: list = []
+    if request.use_reference_images:
+        try:
+            reference_images = collect_reference_images(
+                characters=characters, environment=environment
+            )
+        except Exception:
+            # Reference images are best-effort; proceed without them.
+            reference_images = []
+
+    # Generate image via configured provider
+    try:
+        provider = get_image_provider()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Image provider not available: {exc}",
+        )
+
+    try:
+        if reference_images:
+            image_bytes = await provider.edit(
+                prompt=prompt, reference_images=reference_images, size=request.size
+            )
+        else:
+            image_bytes = await provider.generate(
+                prompt=prompt, size=request.size
+            )
+    except ImageProviderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Image generation failed: {exc}",
+        )
+
+    # Validate generated image bytes match expected extension
+    try:
+        ext, _mime = storage.validate_image_bytes(image_bytes)
+    except storage.InvalidImageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Generated image is invalid: {exc}",
+        )
+
+    # Build storage path and save
+    relative_path = storage.build_relative_path(
+        project_id=project_id,
+        asset_type=storage.ASSET_KEYFRAME,
+        asset_id=scene_id,
+        version=_next_keyframe_version_for_endpoint(db, scene_id),
+        extension=ext,
+    )
+
+    try:
+        storage.save_image(image_bytes, relative_path)
+    except storage.StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(exc),
+        )
+
+    try:
+        keyframe = crud.create_scene_keyframe_upload(
+            db=db,
+            scene_id=scene_id,
+            file_path=relative_path,
+            is_primary=False,
+        )
+    except IntegrityError:
+        db.rollback()
+        try:
+            storage.delete_file(relative_path)
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Keyframe could not be created due to a version conflict",
+        )
+
+    return schemas.SceneKeyframeGenerateResponse(
+        keyframe=keyframe,
+        prompt_used=prompt,
+        provider=image_settings.provider,
+    )
+
+
+def _next_keyframe_version_for_endpoint(db, scene_id: int) -> int:
+    """Return the next positive version for a scene's keyframes."""
+    max_version = (
+        db.query(models.SceneKeyframe.version)
+        .filter(models.SceneKeyframe.scene_id == scene_id)
+        .order_by(models.SceneKeyframe.version.desc())
+        .first()
+    )
+    return (max_version[0] if max_version else 0) + 1
+
+
+@app.get(
+    "/api/scenes/{scene_id}/keyframes",
+    response_model=schemas.SceneKeyframeListResponse,
+    summary="List keyframes belonging to a scene",
+)
+def list_scene_keyframes_endpoint(
+    scene_id: int,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(database.get_db),
+):
+    """Retrieve keyframes for a scene, ordered by version."""
+    scene = crud.get_scene(db=db, scene_id=scene_id)
+    if not scene:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Scene with id {scene_id} not found",
+        )
+    if limit > 1000:
+        limit = 1000
+    keyframes = crud.get_scene_keyframes(db=db, scene_id=scene_id, skip=skip, limit=limit)
+    total = crud.count_scene_keyframes(db=db, scene_id=scene_id)
+    return {"keyframes": keyframes, "total": total}
+
+
+@app.put(
+    "/api/scene-keyframes/{keyframe_id}/primary",
+    response_model=schemas.SceneKeyframeResponse,
+    summary="Set a keyframe as primary for its scene",
+)
+def set_primary_scene_keyframe_endpoint(
+    keyframe_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Set a keyframe as primary. The previous primary is demoted."""
+    keyframe = crud.set_primary_scene_keyframe(db=db, keyframe_id=keyframe_id)
+    if not keyframe:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Keyframe with id {keyframe_id} not found",
+        )
+    return keyframe
+
+
+@app.delete(
+    "/api/scene-keyframes/{keyframe_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a scene keyframe and its image file",
+)
+def delete_scene_keyframe_endpoint(
+    keyframe_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Delete a keyframe and remove its stored image file."""
+    keyframe = crud.get_scene_keyframe(db=db, keyframe_id=keyframe_id)
+    if not keyframe:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Keyframe with id {keyframe_id} not found",
+        )
+
+    file_path = keyframe.file_path
+    success = crud.delete_scene_keyframe(db=db, keyframe_id=keyframe_id)
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Keyframe with id {keyframe_id} not found",
+        )
+
+    # Clean up the stored file
+    if file_path:
+        try:
+            resolved = storage.resolve_relative_path(file_path)
+            if resolved.is_file():
+                storage.delete_file(file_path)
+        except storage.InvalidAssetPathError:
+            pass  # Unsafe path; only the DB row was removed
+
+    return None
+
+
+@app.get(
+    "/api/scene-keyframes/{keyframe_id}/file",
+    summary="Serve a scene keyframe image file",
+)
+def serve_scene_keyframe_file_endpoint(
+    keyframe_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Serve the stored image bytes for a scene keyframe."""
+    keyframe = crud.get_scene_keyframe(db=db, keyframe_id=keyframe_id)
+    if not keyframe:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Keyframe with id {keyframe_id} not found",
+        )
+
+    try:
+        resolved = storage.resolve_relative_path(keyframe.file_path)
+    except storage.InvalidAssetPathError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Keyframe file for id {keyframe_id} not found",
+        )
+
+    if not resolved.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Keyframe file for id {keyframe_id} not found",
+        )
+
+    try:
+        media_type = storage.media_type_for_path(keyframe.file_path)
+    except storage.InvalidAssetPathError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Keyframe file for id {keyframe_id} not found",
+        )
+
+    return FileResponse(path=str(resolved), media_type=media_type)

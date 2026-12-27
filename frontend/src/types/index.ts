@@ -338,6 +338,25 @@ export interface ApiErrorBody {
   detail?: string;
 }
 
+// ---------------------------------------------------------------------------
+// Scene keyframe types (matching backend schemas.py SceneKeyframe*)
+// ---------------------------------------------------------------------------
+
+export interface SceneKeyframeResponse {
+  id: number;
+  scene_id: number;
+  version: number;
+  file_path: string;
+  is_primary: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SceneKeyframeListResponse {
+  keyframes: SceneKeyframeResponse[];
+  total: number;
+}
+
 export interface WorkflowStage {
   id: string;
   title: string;

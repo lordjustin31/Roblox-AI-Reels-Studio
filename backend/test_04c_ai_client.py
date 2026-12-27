@@ -7,6 +7,7 @@ or network calls are required.
 Run with:  python test_04c_ai_client.py   (from the backend directory)
 """
 
+from unittest.mock import patch
 import os
 import sys
 import asyncio
@@ -139,20 +140,22 @@ def handler_empty_choices(request: httpx.Request) -> httpx.Response:
 
 def test_settings_defaults():
     """Settings use verified OmniRoute defaults."""
-    s = AISettings()
-    check("base_url default", s.base_url == "http://localhost:20128")
-    check("model_id default", s.model_id == "kc/kilo-auto/free")
-    check("timeout default", s.timeout_seconds == 60.0)
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("AI_BASE_URL", None)
+        os.environ.pop("AI_MODEL_ID", None)
+        os.environ.pop("AI_TIMEOUT_SECONDS", None)
+
+        s = AISettings()
+        check("base_url default", s.base_url == "http://localhost:20128")
+        check("model_id default", s.model_id == "kc/kilo-auto/free")
+        check("timeout default", s.timeout_seconds == 60.0)
 
 
 def test_settings_timeout_from_env():
     """AI_TIMEOUT_SECONDS env var overrides the default timeout."""
-    os.environ["AI_TIMEOUT_SECONDS"] = "120"
-    try:
+    with patch.dict(os.environ, {"AI_TIMEOUT_SECONDS": "120"}):
         s = AISettings()
         check("timeout env override 120", s.timeout_seconds == 120.0)
-    finally:
-        os.environ.pop("AI_TIMEOUT_SECONDS", None)
 
 
 def test_settings_timeout_invalid_falls_back():

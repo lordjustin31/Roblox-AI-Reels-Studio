@@ -1,3 +1,4 @@
+from functools import wraps
 import sys
 import pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
@@ -25,15 +26,28 @@ def check(name, condition):
         failed.append(name)
         print(f'  FAIL: {name}')
 
+def restore_test_state(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        orig_session_local = database.SessionLocal
+        orig_overrides = dict(app.dependency_overrides)
+        try:
+            return func(*args, **kwargs)
+        finally:
+            database.SessionLocal = orig_session_local
+            app.dependency_overrides = orig_overrides
+    return wrapper
+
+@restore_test_state
 def test_scene_casting_lifecycle():
     print('--- Test: scene casting lifecycle ---')
     engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     Base.metadata.create_all(bind=engine)
-    
+
     app.dependency_overrides[get_db] = lambda: TestingSessionLocal()
     database.SessionLocal = TestingSessionLocal
-    
+
     db = TestingSessionLocal()
     proj = models.Project(title='Proj')
     db.add(proj)
@@ -61,32 +75,33 @@ def test_scene_casting_lifecycle():
     db.refresh(env)
     env_id = env.id
     db.close()
-    
+
     client = TestClient(app)
     client.post(f'/api/stories/{story_id}/characters', json={'character_id': char_id})
     client.post(f'/api/stories/{story_id}/environments', json={'environment_id': env_id})
-    
+
     resp = client.post(f'/api/scenes/{scene_id}/characters', json={'character_id': char_id})
     check('assign character returns 201', resp.status_code == 201 and resp.json()['created'] is True)
-    
+
     resp = client.post(f'/api/scenes/{scene_id}/environments', json={'environment_id': env_id})
     check('assign environment returns 201', resp.status_code == 201 and resp.json()['created'] is True)
-    
+
     resp = client.post(f'/api/scenes/{scene_id}/characters', json={'character_id': char_id})
     check('duplicate character assignment 200', resp.status_code == 200 and resp.json()['created'] is False)
-    
+
     resp = client.post(f'/api/scenes/{scene_id}/environments', json={'environment_id': env_id})
     check('duplicate environment assignment 200', resp.status_code == 200 and resp.json()['created'] is False)
     engine.dispose()
 
+@restore_test_state
 def test_integrity_error_recovery():
     print('--- Test: IntegrityError recovery path ---')
     engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     Base.metadata.create_all(bind=engine)
-    
+
     database.SessionLocal = TestingSessionLocal
-    
+
     db = TestingSessionLocal()
     proj = models.Project(title='Proj')
     db.add(proj)

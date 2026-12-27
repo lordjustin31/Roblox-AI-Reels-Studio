@@ -200,6 +200,13 @@ class Scene(Base):
         overlaps="scene_associations",
     )
 
+    keyframes = relationship(
+        "SceneKeyframe",
+        back_populates="scene",
+        cascade="all, delete-orphan",
+        order_by="SceneKeyframe.version",
+    )
+
     __table_args__ = (
         UniqueConstraint("story_id", "scene_number", name="uq_story_scene_number"),
         UniqueConstraint("story_id", "order_index", name="uq_story_order_index"),
@@ -589,4 +596,56 @@ class SceneEnvironment(Base):
             name="fk_scene_environments_environment_project",
         ),
         Index("ix_scene_environments_environment_id", "environment_id"),
+    )
+
+
+class SceneKeyframe(Base):
+    """A keyframe image version for a scene.
+
+    ``file_path`` stores a path relative to the configured asset root.
+    ``version`` is a positive integer, unique per scene. At most one keyframe
+    per scene may be primary (partial unique index).
+    """
+
+    __tablename__ = "scene_keyframes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    scene_id = Column(
+        Integer,
+        ForeignKey("scenes.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    version = Column(Integer, nullable=False)
+    file_path = Column(Text, nullable=False)
+    is_primary = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    scene = relationship("Scene", back_populates="keyframes")
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["scene_id"],
+            ["scenes.id"],
+            ondelete="CASCADE",
+            name="fk_scene_keyframes_scene",
+        ),
+        UniqueConstraint("scene_id", "version", name="uq_scene_keyframes_version"),
+        CheckConstraint("version >= 1", name="ck_scene_keyframes_version"),
+        CheckConstraint(
+            "is_primary IN (0, 1)", name="ck_scene_keyframes_is_primary"
+        ),
+        # Partial unique index: at most one primary keyframe per scene.
+        Index(
+            "uq_scene_keyframes_primary",
+            "scene_id",
+            unique=True,
+            sqlite_where=text("is_primary = 1"),
+        ),
     )

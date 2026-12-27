@@ -252,4 +252,3 @@ export function Stories() {
     </main>
   );
 }
-

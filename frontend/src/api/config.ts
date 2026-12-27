@@ -27,6 +27,11 @@ export const API_CONFIG = {
     AI: '/api/ai',
     AI_GENERATE_STORY: '/api/ai/generate-story',
     AI_EXTRACT_ASSETS: '/api/ai/extract-assets',
+    SCENE_KEYFRAMES_LIST: (sceneId: number) => `/api/scenes/${sceneId}/keyframes`,
+    SCENE_KEYFRAMES_UPLOAD: (sceneId: number) => `/api/scenes/${sceneId}/keyframes/upload`,
+    SCENE_KEYFRAME_PRIMARY: (keyframeId: number) => `/api/scene-keyframes/${keyframeId}/primary`,
+    SCENE_KEYFRAME_DELETE: (keyframeId: number) => `/api/scene-keyframes/${keyframeId}`,
+    SCENE_KEYFRAME_FILE: (keyframeId: number) => `/api/scene-keyframes/${keyframeId}/file`,
   } as const,
 };
 

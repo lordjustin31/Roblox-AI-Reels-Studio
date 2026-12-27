@@ -4,6 +4,7 @@ import type {
   SceneResponse,
   Character,
   Environment,
+  SceneKeyframeResponse,
   ApiErrorBody,
 } from '@/types';
 import {
@@ -13,6 +14,11 @@ import {
   reorderScenes,
   fetchStoryCharacters,
   fetchStoryEnvironments,
+  fetchSceneKeyframes,
+  uploadSceneKeyframe,
+  setKeyframePrimary,
+  deleteSceneKeyframe,
+  keyframeFileUrl,
   ApiError,
 } from '@/api/client';
 import './Story.css';
@@ -34,6 +40,22 @@ export function Storyboard() {
   const [sceneEdits, setSceneEdits] = useState<Record<number, SceneResponse>>({});
   const [savingSceneId, setSavingSceneId] = useState<number | null>(null);
   const [reordering, setReordering] = useState(false);
+
+  // --- Scene keyframe state (Milestone 05F-2) ---
+  const [sceneKeyframes, setSceneKeyframes] = useState<
+    Record<number, SceneKeyframeResponse[]>
+  >({});
+  const [loadingKeyframes, setLoadingKeyframes] = useState<
+    Record<number, boolean>
+  >({});
+  const [uploadingKeyframe, setUploadingKeyframe] = useState<
+    Record<number, boolean>
+  >({});
+  const [deletingKeyframe, setDeletingKeyframe] = useState<Set<number>>(
+    new Set()
+  );
+  const [keyframeError, setKeyframeError] = useState<string | null>(null);
+  const [keyframeSuccess, setKeyframeSuccess] = useState<string | null>(null);
 
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -67,6 +89,27 @@ export function Storyboard() {
     loadStoriesList();
   }, [loadStoriesList]);
 
+  // ---------------------------------------------------------------------------
+  // Scene Keyframe Management (Milestone 05F-2)
+  // ---------------------------------------------------------------------------
+
+  const loadSceneKeyframes = useCallback(async (sceneId: number) => {
+    setLoadingKeyframes((prev) => ({ ...prev, [sceneId]: true }));
+    setKeyframeError(null);
+    try {
+      const data = await fetchSceneKeyframes(sceneId);
+      setSceneKeyframes((prev) => ({ ...prev, [sceneId]: data.keyframes }));
+    } catch (err) {
+      setKeyframeError(
+        err instanceof ApiError
+          ? 'Failed to load keyframes: ' + ((err.body as ApiErrorBody)?.detail || err.status)
+          : 'Failed to load keyframes'
+      );
+    } finally {
+      setLoadingKeyframes((prev) => ({ ...prev, [sceneId]: false }));
+    }
+  }, [setLoadingKeyframes, setKeyframeError, setSceneKeyframes]);
+
   const loadStoryDetails = useCallback(async (storyId: number) => {
     setLoadingStory(true);
     setStoryError(null);
@@ -89,13 +132,107 @@ export function Storyboard() {
         setSavedEnvironments([]);
         setAssetsError(err instanceof ApiError ? 'Failed to load assets: ' + ((err.body as ApiErrorBody)?.detail || err.status) : 'Failed to load story assets');
       }
+
+      // Load keyframes for each scene.
+      await Promise.all(
+        data.scenes.map((s) => loadSceneKeyframes(s.id))
+      );
     } catch (err) {
       setStoryError(err instanceof ApiError ? 'Failed to load story details: ' + ((err.body as ApiErrorBody)?.detail || err.status) : 'Failed to load story details');
       setStory(null);
     } finally {
       setLoadingStory(false);
     }
-  }, []);
+  }, [loadSceneKeyframes]);
+
+  // ---------------------------------------------------------------------------
+  // Scene Keyframe Management (Milestone 05F-2)
+  // ---------------------------------------------------------------------------
+
+  const handleUploadKeyframe = async (sceneId: number, file: File): Promise<void> => {
+    setUploadingKeyframe((prev) => ({ ...prev, [sceneId]: true }));
+    setKeyframeError(null);
+    try {
+      const created = await uploadSceneKeyframe(sceneId, file);
+      setSceneKeyframes((prev) => ({
+        ...prev,
+        [sceneId]: [...(prev[sceneId] ?? []), created],
+      }));
+      setKeyframeSuccess('Keyframe v' + created.version + ' uploaded successfully.');
+      setTimeout(() => setKeyframeSuccess(null), 4000);
+    } catch (err) {
+      setKeyframeError(
+        err instanceof ApiError
+          ? 'Upload failed: ' + ((err.body as ApiErrorBody)?.detail || err.status)
+          : 'Upload failed'
+      );
+    } finally {
+      setUploadingKeyframe((prev) => ({ ...prev, [sceneId]: false }));
+    }
+  };
+
+  const handleSetPrimary = async (keyframeId: number, sceneId: number) => {
+    setKeyframeError(null);
+    try {
+      await setKeyframePrimary(keyframeId);
+      setSceneKeyframes((prev) => {
+        const list = prev[sceneId] ?? [];
+        return {
+          ...prev,
+          [sceneId]: list.map((kf) =>
+            kf.id === keyframeId ? { ...kf, is_primary: true } : { ...kf, is_primary: false }
+          ),
+        };
+      });
+      setKeyframeSuccess('Primary keyframe set.');
+      setTimeout(() => setKeyframeSuccess(null), 3000);
+    } catch (err) {
+      setKeyframeError(
+        err instanceof ApiError
+          ? 'Failed to set primary: ' + ((err.body as ApiErrorBody)?.detail || err.status)
+          : 'Failed to set primary'
+      );
+    }
+  };
+
+  const handleDeleteKeyframe = async (keyframeId: number, sceneId: number) => {
+    if (!window.confirm('Delete this keyframe and its image file?')) return;
+    setDeletingKeyframe((prev) => new Set([...prev, keyframeId]));
+    setKeyframeError(null);
+    try {
+      await deleteSceneKeyframe(keyframeId);
+      setSceneKeyframes((prev) => {
+        const list = prev[sceneId] ?? [];
+        return {
+          ...prev,
+          [sceneId]: list.filter((kf) => kf.id !== keyframeId),
+        };
+      });
+      setKeyframeSuccess('Keyframe deleted.');
+      setTimeout(() => setKeyframeSuccess(null), 3000);
+    } catch (err) {
+      setKeyframeError(
+        err instanceof ApiError
+          ? 'Delete failed: ' + ((err.body as ApiErrorBody)?.detail || err.status)
+          : 'Delete failed'
+      );
+    } finally {
+      setDeletingKeyframe((prev) => {
+        const next = new Set(prev);
+        next.delete(keyframeId);
+        return next;
+      });
+    }
+  };
+
+  // Load keyframes whenever story details change.
+  useEffect(() => {
+    if (story) {
+      story.scenes.forEach((s) => {
+        loadSceneKeyframes(s.id);
+      });
+    }
+  }, [story, loadSceneKeyframes]);
 
   useEffect(() => {
     if (selectedStoryId !== null) {
@@ -391,6 +528,65 @@ export function Storyboard() {
                               <option value="completed">Completed</option>
                             </select>
                           </div>
+                          <div style={{ marginTop: 20, paddingTop: 16, borderTop: '1px solid #2a2a36' }}>
+                            <h4 style={{ fontSize: 13, fontWeight: 700, color: '#9494a0', textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: 10 }}>Keyframes</h4>
+                            {loadingKeyframes[scene.id] && (
+                              <div className="empty-state" style={{ padding: 24 }}>
+                                <div className="spinner" role="status" aria-label="Loading keyframes" />
+                                <p style={{ margin: 8 }}>Loading keyframes...</p>
+                              </div>
+                            )}
+                            {keyframeError && <div className="alert alert-error" style={{ marginBottom: 12 }}>{keyframeError}</div>}
+                            {keyframeSuccess && <div className="alert alert-success" style={{ marginBottom: 12 }}>{keyframeSuccess}</div>}
+                            {sceneKeyframes[scene.id] && (
+                              <>
+                                {sceneKeyframes[scene.id].length === 0 ? (
+                                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', padding: 32, gap: 12, color: '#71717a' }}>
+                                    <span style={{ fontSize: 14 }}>No keyframes yet</span>
+                                    <p style={{ fontSize: 12, margin: 0 }}>Upload an image to set a reference frame for this scene.</p>
+                                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 13, color: '#c084fc', marginTop: 12 }}>
+                                      <input type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => { if (e.target.files?.[0]) handleUploadKeyframe(scene.id, e.target.files[0]); }} />
+                                      <span>Upload keyframe</span>
+                                    </label>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 12, marginBottom: 12 }}>
+                                      {sceneKeyframes[scene.id].map((kf) => (
+                                        <div key={kf.id} className="asset-card" style={{ position: 'relative', padding: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                          <img src={keyframeFileUrl(kf.id)} alt={`Keyframe v${kf.version}`} style={{ width: '100%', height: 120, objectFit: 'cover', borderRadius: 6, background: '#1e1e26' }} />
+                                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11 }}>
+                                            <span style={{ color: '#e8e8ea', fontWeight: 600 }}>v{kf.version}</span>
+                                            {kf.is_primary ? <span style={{ background: 'rgba(34, 197, 94, 0.15)', color: '#22c55e', border: '1px solid rgba(34, 197, 94, 0.4)', padding: '2px 6px', borderRadius: 4, fontWeight: 700 }}>Primary</span> : null}
+                                          </div>
+                                          <div style={{ display: 'flex', gap: 6 }}>
+                                            <button type="button" disabled={uploadingKeyframe[scene.id]} onClick={() => handleSetPrimary(kf.id, scene.id)} className="btn-secondary" style={{ flex: 1, padding: '4px 8px', fontSize: 11 }}>
+                                              {kf.is_primary ? 'Primary' : 'Set Primary'}
+                                            </button>
+                                            <button type="button" disabled={deletingKeyframe.has(kf.id)} onClick={() => handleDeleteKeyframe(kf.id, scene.id)} style={{ padding: '4px 8px', fontSize: 11, color: '#ef4444', background: 'transparent', border: '1px solid #ef4444', borderRadius: 4, cursor: 'pointer' }}>
+                                              Delete
+                                            </button>
+                                          </div>
+                                        </div>
+                                      ))}
+                                    </div>
+                                    <div style={{ marginTop: 12 }}>
+                                      <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontSize: 13, color: '#c084fc', marginTop: 8 }}>
+                                        <input type="file" accept="image/*" style={{ display: 'none' }} onChange={(e) => { if (e.target.files?.[0]) handleUploadKeyframe(scene.id, e.target.files[0]); }} />
+                                        <span>+ Add Keyframe</span>
+                                      </label>
+                                    </div>
+                                    {uploadingKeyframe[scene.id] && (
+                                      <div className="empty-state" style={{ padding: 16 }}>
+                                        <div className="spinner" role="status" aria-label="Uploading keyframe" />
+                                        <p style={{ margin: 8 }}>Uploading...</p>
+                                      </div>
+                                    )}
+                                  </>
+                                )}
+                              </>
+                            )}
+                            </div>
                         </div>
 
                         <div style={{ marginTop: 16, display: 'flex', justifyContent: 'flex-end' }}>

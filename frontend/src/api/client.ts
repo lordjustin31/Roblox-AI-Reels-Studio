@@ -32,6 +32,8 @@ import type {
   Environment,
   AssetApprovalRequest,
   AssetApprovalResponse,
+  SceneKeyframeResponse,
+  SceneKeyframeListResponse,
 } from '@/types';
 
 export class ApiError extends Error {
@@ -432,4 +434,85 @@ export async function saveGeneratedStory(
     API_CONFIG.ENDPOINTS.SAVE_GENERATED_STORY,
     request
   );
+}
+
+// ---------------------------------------------------------------------------
+// Scene keyframe API functions
+// ---------------------------------------------------------------------------
+
+/**
+ * Fetch all keyframes belonging to a scene, ordered by version.
+ */
+export async function fetchSceneKeyframes(
+  sceneId: number
+): Promise<SceneKeyframeListResponse> {
+  return get<SceneKeyframeListResponse>(
+    API_CONFIG.ENDPOINTS.SCENE_KEYFRAMES_LIST(sceneId)
+  );
+}
+
+/**
+ * Upload a keyframe image file for a scene.
+ * Sends the file as multipart/form-data and returns the created keyframe record.
+ */
+export async function uploadSceneKeyframe(
+  sceneId: number,
+  file: File
+): Promise<SceneKeyframeResponse> {
+  const formData = new FormData();
+  formData.append('file', file);
+
+  const url = `${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.SCENE_KEYFRAMES_UPLOAD(sceneId)}`;
+
+  const response = await fetch(url, {
+    method: 'POST',
+    body: formData,
+  });
+
+  if (!response.ok) {
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      body = await response.text();
+    }
+    throw new ApiError(
+      `API request failed: ${response.status} ${response.statusText}`,
+      response.status,
+      body
+    );
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    return (await response.json()) as SceneKeyframeResponse;
+  }
+  return (await response.text()) as unknown as SceneKeyframeResponse;
+}
+
+/**
+ * Set a keyframe as primary for its scene. The previous primary is demoted.
+ */
+export async function setKeyframePrimary(
+  keyframeId: number
+): Promise<SceneKeyframeResponse> {
+  return put<SceneKeyframeResponse>(
+    API_CONFIG.ENDPOINTS.SCENE_KEYFRAME_PRIMARY(keyframeId)
+  );
+}
+
+/**
+ * Delete a scene keyframe and its image file.
+ */
+export async function deleteSceneKeyframe(keyframeId: number): Promise<void> {
+  return del<void>(API_CONFIG.ENDPOINTS.SCENE_KEYFRAME_DELETE(keyframeId));
+}
+
+/**
+ * Construct the URL for serving a scene keyframe image file.
+ */
+export function keyframeFileUrl(keyframeId: number): string {
+  return `${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.SCENE_KEYFRAME_FILE(
+    keyframeId
+  )}`;
 }

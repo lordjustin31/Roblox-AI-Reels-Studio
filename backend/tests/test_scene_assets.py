@@ -2,7 +2,7 @@ import unittest
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.exc import IntegrityError
-from backend.models import Base, Project, Story, Scene, Character, Environment, SceneCharacter, SceneEnvironment
+from models import Base, Project, Story, Scene, Character, Environment, SceneCharacter, SceneEnvironment
 
 class TestSceneAssetConstraints(unittest.TestCase):
     def setUp(self):

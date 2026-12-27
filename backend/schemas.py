@@ -639,3 +639,114 @@ class SceneAssetAssociationResponse(BaseModel):
     story_id: int
     project_id: int
     created: bool
+
+
+# ---------------------------------------------------------------------------
+# Scene Keyframe Schemas (Milestone 05F-1)
+# ---------------------------------------------------------------------------
+
+class SceneKeyframeResponse(BaseModel):
+    """Schema returned to the client for a single scene keyframe."""
+    id: int
+    scene_id: int
+    version: int
+    file_path: str
+    is_primary: bool
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class SceneKeyframeListResponse(BaseModel):
+    """Schema for listing keyframes belonging to a scene."""
+    keyframes: List[SceneKeyframeResponse]
+    total: int
+
+
+class SceneKeyframeCreate(BaseModel):
+    """Input schema for creating a new keyframe version for a scene.
+
+    ``version`` must be a positive integer (>= 1) and unique per scene.
+    ``file_path`` is a relative, traversal-free path under the asset root;
+    it is validated here and never resolved on disk. ``is_primary`` defaults
+    to False; promoting to primary is handled transactionally by the CRUD
+    layer.
+    """
+
+    version: int = Field(..., ge=1, description="Positive integer version (>= 1)")
+    file_path: str = Field(..., min_length=1, description="Relative path to the keyframe image")
+    is_primary: bool = Field(default=False, description="Whether this is the primary keyframe")
+
+    @field_validator("file_path")
+    @classmethod
+    def _validate_file_path(cls, v: str) -> str:
+        return _validate_relative_file_path(v)
+
+
+class SceneKeyframeUpdate(BaseModel):
+    """Schema for updating an existing keyframe. All fields are optional.
+
+    Setting ``is_primary`` to True is handled transactionally by the CRUD
+    layer to preserve the at-most-one-primary invariant per scene.
+    """
+
+    version: Optional[int] = Field(None, ge=1)
+    file_path: Optional[str] = Field(None, min_length=1)
+    is_primary: Optional[bool] = None
+
+    @field_validator("file_path")
+    @classmethod
+    def _validate_file_path(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        return _validate_relative_file_path(v)
+
+
+# ---------------------------------------------------------------------------
+# Scene Keyframe Generation Schemas (Milestone 05F-3A)
+# ---------------------------------------------------------------------------
+
+class SceneKeyframeGenerateRequest(BaseModel):
+    """Request body for generating a scene keyframe via image AI.
+
+    ``prompt_override`` optionally replaces the auto-built scene prompt.
+    ``use_reference_images`` controls whether character/environment reference
+    images are included as input to the provider.
+    """
+
+    prompt_override: Optional[str] = Field(
+        None, max_length=4000,
+        description="Override the auto-generated scene prompt",
+    )
+    use_reference_images: bool = Field(
+        default=True,
+        description="Include character/environment reference images if available",
+    )
+    size: str = Field(
+        default="1024x1536",
+        description="Image size: 1024x1024, 1024x1536, or 1536x1024",
+    )
+
+    @field_validator("size")
+    @classmethod
+    def _validate_size(cls, v: str) -> str:
+        allowed = {"1024x1024", "1024x1536", "1536x1024"}
+        if v not in allowed:
+            raise ValueError(f"size must be one of {sorted(allowed)}")
+        return v
+
+
+class SceneKeyframeGenerateResponse(BaseModel):
+    """Response returned after generating a scene keyframe."""
+
+    keyframe: SceneKeyframeResponse
+    prompt_used: str
+    provider: str
+
+
+class SceneKeyframeGenerateListResponse(BaseModel):
+    """Placeholder for future batch generation response."""
+
+    keyframes: List[SceneKeyframeResponse]
+    total: int

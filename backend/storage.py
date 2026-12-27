@@ -29,7 +29,8 @@ from config import settings
 # Asset types accepted by the storage layer. Keep this small and explicit.
 ASSET_CHARACTER = "character"
 ASSET_ENVIRONMENT = "environment"
-ASSET_TYPES = frozenset({ASSET_CHARACTER, ASSET_ENVIRONMENT})
+ASSET_KEYFRAME = "keyframe"
+ASSET_TYPES = frozenset({ASSET_CHARACTER, ASSET_ENVIRONMENT, ASSET_KEYFRAME})
 
 # Map actual detected image format -> canonical extension and MIME type.
 _FORMAT_TO_EXT = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
