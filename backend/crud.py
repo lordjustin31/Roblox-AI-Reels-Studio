@@ -725,13 +725,16 @@ def delete_scene_video(db: Session, video_id: int) -> bool:
 
     Only the database row is removed; the caller is responsible for deleting
     the associated video file from storage.
+
+    This function marks the row for deletion but does NOT commit. The caller
+    is responsible for managing the transaction (commit or rollback) so that
+    a failed file operation can roll back the database deletion.
     """
     db_video = get_scene_video(db, video_id)
     if not db_video:
         return False
 
     db.delete(db_video)
-    db.commit()
     return True
 
 

@@ -30,14 +30,40 @@ from config import settings
 ASSET_CHARACTER = "character"
 ASSET_ENVIRONMENT = "environment"
 ASSET_KEYFRAME = "keyframe"
-ASSET_TYPES = frozenset({ASSET_CHARACTER, ASSET_ENVIRONMENT, ASSET_KEYFRAME})
+ASSET_VIDEO = "video"
+ASSET_TYPES = frozenset(
+    {ASSET_CHARACTER, ASSET_ENVIRONMENT, ASSET_KEYFRAME, ASSET_VIDEO}
+)
 
-# Map actual detected image format -> canonical extension and MIME type.
+# Map actual detected format -> canonical extension and MIME type.
+# Image formats detected by Pillow; video formats detected by signature checks.
 _FORMAT_TO_EXT = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
-_EXT_TO_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+_EXT_TO_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+}
 
 # Extensions accepted from clients; .jpeg is normalized to .jpg internally.
 _ACCEPTED_UPLOAD_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
+# Video extensions supported in Milestone 05F-4B. .mov is intentionally excluded
+# because its ftyp signature cannot be reliably distinguished from MP4.
+_ACCEPTED_VIDEO_EXTENSIONS = frozenset({".mp4", ".webm"})
+
+# Video container magic-byte signatures.
+_MP4_FTYP_BRANDS = frozenset(
+    {b"isom", b"iso2", b"mp41", b"mp42", b"avc1", b"M4V ", b"mmp4"}
+)
+_WEBM_EBML_HEADER = b"\x1a\x45\xdf\xa3"
+# EBML DocType element ID (0x4282). WebM files use DocType "webm";
+# Matroska files use DocType "matroska". Both share the EBML header,
+# so the DocType is required to distinguish WebM from Matroska.
+_WEBM_DOCTYPE_ID = b"\x42\x82"
+_WEBM_DOCTYPE_VALUE = b"webm"
 
 # Maximum decoded pixels allowed for a single image. Guards against
 # decompression bombs while staying well below Pillow's default warning
@@ -59,6 +85,10 @@ class InvalidImageError(StorageError):
 
 class FileAlreadyExistsError(StorageError):
     """Raised when a destination reference file already exists."""
+
+
+class InvalidVideoError(StorageError):
+    """Raised when bytes are not a supported video or exceed limits."""
 
 
 def _validate_positive_int(value: int, name: str) -> None:
@@ -87,7 +117,7 @@ def build_relative_path(
     if ext == ".jpeg":
         ext = ".jpg"  # canonicalize; .jpeg and .jpg are the same format
     if ext not in _EXT_TO_MIME:
-        raise InvalidImageError(f"Unsupported image extension: {extension!r}")
+        raise InvalidImageError(f"Unsupported extension: {extension!r}")
     unique = uuid.uuid4().hex[:12]
     return (
         f"project_{project_id}/{asset_type}s/{asset_type}_{asset_id}/"
@@ -201,6 +231,108 @@ def save_image(data: bytes, relative_path: str) -> str:
         except OSError as exc:
             # Hard links unsupported (e.g. some network/FAT filesystems) or
             # another I/O error. Fail closed rather than risk overwrite.
+            raise StorageError(
+                f"Could not atomically store reference file: {exc}"
+            ) from exc
+    except FileExistsError as exc:
+        raise FileAlreadyExistsError(
+            f"Reference file already exists: {relative_path}"
+        ) from exc
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+    return relative_path
+
+
+def validate_video_bytes(data: bytes) -> Tuple[str, str]:
+    """Verify ``data`` is a supported MP4 or WebM video; return ``(extension, mime_type)``.
+
+    Performs container signature (magic-byte) checks only. This confirms the
+    container header is syntactically plausible; it does NOT guarantee the video
+    is fully decodable or playable.
+
+    Enforces ``settings.max_video_upload_bytes`` server-side.
+    """
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise InvalidVideoError("Uploaded file is empty")
+    if len(data) > settings.max_video_upload_bytes:
+        raise InvalidVideoError("Uploaded file exceeds the maximum allowed size")
+
+    # Detect MP4 via ftyp box. Box layout: size(0-3), type(4-7)='ftyp',
+    # major brand(8-11). Check both that the box type is 'ftyp' and that the
+    # major brand at offset 8-11 is a recognized MP4 brand.
+    is_mp4 = False
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        brand = data[8:12]
+        if brand in _MP4_FTYP_BRANDS:
+            is_mp4 = True
+
+    # Detect WebM via EBML header plus DocType check. Both WebM and Matroska
+    # share the EBML magic bytes; the DocType element distinguishes them.
+    is_webm = False
+    if len(data) >= 4 and data[:4] == _WEBM_EBML_HEADER:
+        # Search for the DocType element (ID 0x4282) within the EBML header.
+        # EBML elements use variable-length integer (VInt) encoding for ID
+        # and size. We perform a simple substring search for the DocType ID
+        # followed by its ASCII value "webm".
+        doctype_pos = data.find(_WEBM_DOCTYPE_ID)
+        if doctype_pos != -1:
+            after_id = doctype_pos + len(_WEBM_DOCTYPE_ID)
+            if after_id < len(data):
+                # Read the VInt size byte (low 7 bits give the length for
+                # small values; high bit indicates continuation).
+                size_byte = data[after_id]
+                value_start = after_id + 1
+                value_end = value_start + len(_WEBM_DOCTYPE_VALUE)
+                if value_end <= len(data) and data[value_start:value_end] == _WEBM_DOCTYPE_VALUE:
+                    is_webm = True
+
+    if is_mp4:
+        ext, mime = ".mp4", "video/mp4"
+    elif is_webm:
+        ext, mime = ".webm", "video/webm"
+    else:
+        raise InvalidVideoError("Uploaded file is not a valid MP4 or WebM video")
+
+    return ext, mime
+
+
+def save_file(data: bytes, relative_path: str) -> str:
+    """Atomically write validated ``data`` to ``relative_path`` without overwrite.
+
+    Unlike ``save_image``, this does not run image validation. The caller is
+    responsible for validating content (e.g. ``validate_video_bytes``) before
+    calling this function. Returns the stored relative path.
+
+    Uses the same atomic no-overwrite hard-link pattern as ``save_image``:
+    temp file in the same directory, then hard-link — atomic and fails if the
+    destination exists.
+    """
+    destination = resolve_relative_path(relative_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        raise FileAlreadyExistsError(f"Reference file already exists: {relative_path}")
+
+    ext = Path(relative_path).suffix.lower()
+    fd, temp_name = tempfile.mkstemp(
+        prefix=".tmp_", suffix=ext, dir=str(destination.parent)
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temp_name, destination)
+        except FileExistsError:
+            raise
+        except (AttributeError, NotImplementedError):
+            raise StorageError(
+                "Atomic no-overwrite writes are not supported on this filesystem"
+            )
+        except OSError as exc:
             raise StorageError(
                 f"Could not atomically store reference file: {exc}"
             ) from exc

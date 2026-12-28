@@ -6,6 +6,8 @@ from sqlalchemy.exc import IntegrityError
 from typing import Optional, List
 import io
 import logging
+import os
+import uuid
 
 try:
     from . import models, schemas, crud, database, storage, storage_audit, config
@@ -89,6 +91,7 @@ def root():
 import logging as _logging
 
 _ai_logger = _logging.getLogger("ai.endpoint")
+_video_logger = _logging.getLogger("video.endpoint")
 
 
 @app.exception_handler(AIError)
@@ -799,6 +802,30 @@ _CHUNK_SIZE = 64 * 1024
 async def _read_upload_with_limit(upload: UploadFile) -> bytes:
     """Read an UploadFile in chunks, enforcing ``max_upload_bytes``."""
     max_bytes = config.settings.max_upload_bytes
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(_CHUNK_SIZE)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Uploaded file exceeds the maximum allowed size of {max_bytes} bytes",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _read_video_upload_with_limit(upload: UploadFile) -> bytes:
+    """Read an UploadFile in chunks, enforcing ``max_video_upload_bytes``.
+
+    Separate from ``_read_upload_with_limit`` so video uploads can use a
+    different (typically larger) size limit than image uploads without
+    affecting image behavior.
+    """
+    max_bytes = config.settings.max_video_upload_bytes
     chunks: List[bytes] = []
     total = 0
     while True:
@@ -2396,6 +2423,342 @@ def serve_scene_keyframe_file_endpoint(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Keyframe file for id {keyframe_id} not found",
+        )
+
+    return FileResponse(path=str(resolved), media_type=media_type)
+
+
+def _next_video_version_for_endpoint(db: Session, scene_id: int) -> int:
+    """Return the next positive version for a scene's videos."""
+    max_version = (
+        db.query(models.SceneVideo.version)
+        .filter(models.SceneVideo.scene_id == scene_id)
+        .order_by(models.SceneVideo.version.desc())
+        .first()
+    )
+    return (max_version[0] if max_version else 0) + 1
+
+
+# ---------------------------------------------------------------------------
+# Scene Video Endpoints (Milestone 05F-4B)
+# ---------------------------------------------------------------------------
+
+
+@app.post(
+    "/api/scenes/{scene_id}/videos/upload",
+    response_model=schemas.SceneVideoResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Upload a video file for a scene",
+)
+async def upload_scene_video_endpoint(
+    scene_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(database.get_db),
+):
+    """Upload a video file for a scene.
+
+    - **scene_id**: ID of the parent scene (must exist)
+    - **file**: Video file (MP4 or WebM, max ``max_video_upload_bytes``)
+
+    The server assigns the next version number and stores the video under
+    ``backend/uploads/project_{project_id}/videos/video_{scene_id}/``.
+    Only MP4 and WebM are supported; extension and container signature are
+    both validated.
+    """
+    scene = crud.get_scene(db=db, scene_id=scene_id)
+    if not scene:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Scene with id {scene_id} not found",
+        )
+
+    file_bytes = await _read_video_upload_with_limit(file)
+    try:
+        ext, mime = storage.validate_video_bytes(file_bytes)
+        project_id = scene.story.project_id if scene.story else 0
+        relative_path = storage.build_relative_path(
+            project_id=project_id,
+            asset_type=storage.ASSET_VIDEO,
+            asset_id=scene_id,
+            version=_next_video_version_for_endpoint(db, scene_id),
+            extension=ext,
+        )
+        storage.save_file(file_bytes, relative_path)
+
+        try:
+            video = crud.create_scene_video_upload(
+                db=db,
+                scene_id=scene_id,
+                file_path=relative_path,
+                is_primary=False,
+            )
+            return video
+        except Exception:
+            db.rollback()
+            try:
+                storage.delete_file(relative_path)
+            except Exception:
+                pass
+            raise
+    except storage.InvalidVideoError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except storage.StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Video could not be created due to a version conflict",
+        )
+
+
+@app.get(
+    "/api/scenes/{scene_id}/videos",
+    response_model=schemas.SceneVideoListResponse,
+    summary="List videos belonging to a scene",
+)
+def list_scene_videos_endpoint(
+    scene_id: int,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(database.get_db),
+):
+    """Retrieve videos for a scene, ordered by version."""
+    scene = crud.get_scene(db=db, scene_id=scene_id)
+    if not scene:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Scene with id {scene_id} not found",
+        )
+    if limit > 1000:
+        limit = 1000
+    videos = crud.get_scene_videos(db=db, scene_id=scene_id, skip=skip, limit=limit)
+    total = crud.count_scene_videos(db=db, scene_id=scene_id)
+    return {"videos": videos, "total": total}
+
+
+@app.get(
+    "/api/scene-videos/{video_id}",
+    response_model=schemas.SceneVideoResponse,
+    summary="Get video metadata by ID",
+)
+def get_scene_video_endpoint(
+    video_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Retrieve metadata for a single video by ID."""
+    video = crud.get_scene_video(db=db, video_id=video_id)
+    if not video:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Video with id {video_id} not found",
+        )
+    return video
+
+
+@app.put(
+    "/api/scene-videos/{video_id}/primary",
+    response_model=schemas.SceneVideoResponse,
+    summary="Set a video as primary for its scene",
+)
+def set_primary_scene_video_endpoint(
+    video_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Set a video as primary. The previous primary is demoted in the same
+    transaction."""
+    video = crud.set_primary_scene_video(db=db, video_id=video_id)
+    if not video:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Video with id {video_id} not found",
+        )
+    return video
+
+
+@app.delete(
+    "/api/scene-videos/{video_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a video and its stored file",
+)
+def delete_scene_video_endpoint(
+    video_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Delete a video record and its stored file using a quarantine-based
+    strategy.
+
+    The physical file is moved to a quarantine location before the database
+    record is deleted. If database deletion fails, the file is restored to its
+    original location. If restoration fails, both the record and the quarantined
+    file are preserved and an explicit recovery error is returned.
+
+    If the database record exists but its physical file is missing, the
+    database record is still deleted (no unrelated filesystem error is
+    produced).
+    """
+    video = crud.get_scene_video(db=db, video_id=video_id)
+    if not video:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Video with id {video_id} not found",
+        )
+
+    file_path = video.file_path
+    if file_path:
+        try:
+            resolved = storage.resolve_relative_path(file_path)
+        except storage.InvalidAssetPathError:
+            # Unsafe stored path: never delete outside the storage root.
+            # Preserve the DB record and return a controlled error.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Video file path is unsafe and cannot be deleted; "
+                    "database record was preserved"
+                ),
+            )
+
+        # Move file to quarantine (same filesystem, atomic rename).
+        quarantine_dir = resolved.parent / ".quarantine"
+        quarantine_dir.mkdir(parents=True, exist_ok=True)
+        unique = uuid.uuid4().hex[:12]
+        quarantine_path = quarantine_dir / f"video_{video_id}_{unique}{resolved.suffix}"
+
+        if resolved.is_file():
+            try:
+                os.rename(str(resolved), str(quarantine_path))
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=(
+                        "Video file could not be quarantined; "
+                        "database record was preserved"
+                    ),
+                ) from exc
+        else:
+            # Physical file is missing. Mark that no quarantine move occurred
+            # so we do not attempt to restore or delete a nonexistent file.
+            quarantine_path = None
+
+        try:
+            deleted = crud.delete_scene_video(db=db, video_id=video_id)
+            if not deleted:
+                # The row was already gone (e.g. deleted concurrently). Roll
+                # back, restore any quarantined file, and return 404.
+                db.rollback()
+                if quarantine_path is not None:
+                    try:
+                        os.rename(str(quarantine_path), str(resolved))
+                    except OSError:
+                        raise HTTPException(
+                            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                            detail=(
+                                "Video record not found and file restoration "
+                                "to the original location also failed. The "
+                                "quarantined file is preserved for manual "
+                                "recovery."
+                            ),
+                        )
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Video with id {video_id} not found",
+                )
+            db.commit()
+        except HTTPException:
+            raise
+        except Exception:
+            db.rollback()
+            # Restore quarantined file to original location if one exists.
+            if quarantine_path is not None:
+                try:
+                    os.rename(str(quarantine_path), str(resolved))
+                except OSError:
+                    # Restoration failed: preserve both record and quarantine file.
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail=(
+                            "Video database deletion failed and file restoration "
+                            "to the original location also failed. The video "
+                            "record and its quarantined file are preserved for "
+                            "manual recovery."
+                        ),
+                    )
+            # Restoration succeeded (or no file to restore): return a
+            # controlled 500 error instead of leaking the raw exception.
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=(
+                    "Video database deletion failed; file was restored to its "
+                    "original location and the database record was preserved."
+                ),
+            )
+
+        # Database deletion succeeded: permanently remove quarantined file.
+        if quarantine_path is not None and quarantine_path.exists():
+            try:
+                quarantine_path.unlink()
+            except OSError as exc:
+                # Keep the quarantined file; do not recreate the DB record.
+                # Log the failure but return success since the DB deletion
+                # already committed.
+                _video_logger.warning(
+                    "Video DB deletion succeeded but quarantine cleanup failed: "
+                    "video_id=%s quarantine_path=%s error=%s",
+                    video_id,
+                    str(quarantine_path),
+                    exc,
+                )
+
+    return None
+
+
+@app.get(
+    "/api/scene-videos/{video_id}/file",
+    summary="Serve a scene video file",
+)
+def serve_scene_video_file_endpoint(
+    video_id: int,
+    db: Session = Depends(database.get_db),
+):
+    """Serve the stored video bytes for browser playback.
+
+    Supports HTTP Range requests natively via Starlette FileResponse, enabling
+    video seeking in browsers.
+    """
+    video = crud.get_scene_video(db=db, video_id=video_id)
+    if not video:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Video with id {video_id} not found",
+        )
+
+    try:
+        resolved = storage.resolve_relative_path(video.file_path)
+    except storage.InvalidAssetPathError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Video file for id {video_id} not found",
+        )
+
+    if not resolved.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Video file for id {video_id} not found",
+        )
+
+    try:
+        media_type = storage.media_type_for_path(video.file_path)
+    except storage.InvalidAssetPathError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Video file for id {video_id} not found",
         )
 
     return FileResponse(path=str(resolved), media_type=media_type)

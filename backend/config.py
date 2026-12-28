@@ -73,6 +73,23 @@ class AppSettings:
             {"image/png", "image/jpeg", "image/webp"}
         )
 
+        # Separate, configurable upload limit for videos. Defaults to the same
+        # value as ``max_upload_bytes`` so image behavior is unchanged unless an
+        # operator explicitly sets ``MAX_VIDEO_UPLOAD_BYTES`` to a different
+        # (typically larger) value for video uploads.
+        try:
+            self.max_video_upload_bytes: int = int(
+                os.getenv("MAX_VIDEO_UPLOAD_BYTES", str(self.max_upload_bytes))
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"MAX_VIDEO_UPLOAD_BYTES must be an integer, got {os.getenv('MAX_VIDEO_UPLOAD_BYTES')!r}"
+            ) from exc
+        if self.max_video_upload_bytes <= 0:
+            raise ValueError(
+                f"MAX_VIDEO_UPLOAD_BYTES must be a positive integer, got {self.max_video_upload_bytes}"
+            )
+
     def __repr__(self) -> str:  # pragma: no cover - debug only
         return (
             f"AppSettings(asset_storage_root={str(self.asset_storage_root)!r}, "
