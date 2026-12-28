@@ -750,3 +750,80 @@ class SceneKeyframeGenerateListResponse(BaseModel):
 
     keyframes: List[SceneKeyframeResponse]
     total: int
+
+
+# Shared status type for scene videos: the model CHECK constraint allows only
+# 'pending' | 'generating' | 'completed' | 'failed'. Using Literal surfaces a
+# 422 before hitting the database, which is friendlier than the 500 a CHECK
+# violation would produce.
+VideoStatus = Literal["pending", "generating", "completed", "failed"]
+
+
+# ---------------------------------------------------------------------------
+# Scene Video Schemas (Milestone 05F-4A)
+# ---------------------------------------------------------------------------
+
+class SceneVideoCreate(BaseModel):
+    """Schema for creating a new video version for a scene.
+
+    ``version`` must be a positive integer (>= 1) and unique per scene.
+    ``file_path`` is a relative, traversal-free path under the asset root;
+    it is validated here and never resolved on disk. ``is_primary`` defaults
+    to False; promoting to primary is handled transactionally by the CRUD
+    layer.
+    """
+
+    version: int = Field(..., ge=1, description="Positive integer version (>= 1)")
+    file_path: str = Field(..., min_length=1, description="Relative path to the video")
+    duration_seconds: Optional[int] = Field(None, ge=0, description="Video duration in seconds")
+    status: VideoStatus = Field(default="pending", description="Video lifecycle status")
+    is_primary: bool = Field(default=False, description="Whether this is the primary video")
+
+    @field_validator("file_path")
+    @classmethod
+    def _validate_file_path(cls, v: str) -> str:
+        return _validate_relative_file_path(v)
+
+
+class SceneVideoUpdate(BaseModel):
+    """Schema for updating an existing video. All fields are optional.
+
+    Setting ``is_primary`` to True is handled transactionally by the CRUD
+    layer to preserve the at-most-one-primary invariant per scene.
+    """
+
+    version: Optional[int] = Field(None, ge=1)
+    file_path: Optional[str] = Field(None, min_length=1)
+    duration_seconds: Optional[int] = Field(None, ge=0)
+    status: Optional[VideoStatus] = None
+    is_primary: Optional[bool] = None
+
+    @field_validator("file_path")
+    @classmethod
+    def _validate_file_path(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        return _validate_relative_file_path(v)
+
+
+class SceneVideoResponse(BaseModel):
+    """Schema returned to the client for a single scene video."""
+
+    id: int
+    scene_id: int
+    version: int
+    file_path: str
+    duration_seconds: Optional[int] = None
+    status: str
+    is_primary: bool
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class SceneVideoListResponse(BaseModel):
+    """Schema for listing videos belonging to a scene."""
+
+    videos: List[SceneVideoResponse]
+    total: int

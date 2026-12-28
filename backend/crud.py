@@ -572,6 +572,178 @@ def _next_keyframe_version(db: Session, scene_id: int) -> int:
         .first()
     )
     return (max_version[0] if max_version else 0) + 1
+
+
+# ---------------------------------------------------------------------------
+# Scene Video CRUD (Milestone 05F-4A)
+#
+# Scene videos follow the same pattern as scene keyframes: auto-incremented
+# versions per scene, at most one primary per scene enforced via a partial
+# unique index, and cascade delete on scene deletion. The partial unique
+# index is enforced immediately on flush, so a primary switch must clear the
+# previous primary and flush before the new primary is set.
+# ---------------------------------------------------------------------------
+
+
+def get_scene_video(db: Session, video_id: int) -> Optional[models.SceneVideo]:
+    """Retrieve a single video by its ID."""
+    return (
+        db.query(models.SceneVideo)
+        .filter(models.SceneVideo.id == video_id)
+        .first()
+    )
+
+
+def get_scene_videos(
+    db: Session,
+    scene_id: int,
+    skip: int = 0,
+    limit: int = 100,
+) -> List[models.SceneVideo]:
+    """List a scene's videos ordered by version."""
+    return (
+        db.query(models.SceneVideo)
+        .filter(models.SceneVideo.scene_id == scene_id)
+        .order_by(models.SceneVideo.version)
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+
+
+def count_scene_videos(db: Session, scene_id: int) -> int:
+    """Return the count of videos for a scene."""
+    return (
+        db.query(models.SceneVideo)
+        .filter(models.SceneVideo.scene_id == scene_id)
+        .count()
+    )
+
+
+def _clear_scene_primary(db: Session, scene_id: int) -> None:
+    """Clear the current primary video for a scene, if any, and flush.
+
+    Must be flushed before a different video is marked primary so the
+    partial unique index is never violated, even briefly.
+    """
+    current = (
+        db.query(models.SceneVideo)
+        .filter(
+            models.SceneVideo.scene_id == scene_id,
+            models.SceneVideo.is_primary.is_(True),
+        )
+        .first()
+    )
+    if current is not None:
+        current.is_primary = False
+        db.flush()
+
+
+def create_scene_video_upload(
+    db: Session,
+    scene_id: int,
+    file_path: str,
+    is_primary: bool = False,
+) -> models.SceneVideo:
+    """Create a new video version for a scene.
+
+    Raises IntegrityError if the scene does not exist or a constraint fails.
+    When ``is_primary`` is True, clears the previous primary and flushes first.
+    """
+    try:
+        if is_primary:
+            current = (
+                db.query(models.SceneVideo)
+                .filter(
+                    models.SceneVideo.scene_id == scene_id,
+                    models.SceneVideo.is_primary.is_(True),
+                )
+                .first()
+            )
+            if current is not None:
+                current.is_primary = False
+                db.flush()
+
+        db_video = models.SceneVideo(
+            scene_id=scene_id,
+            version=_next_video_version(db, scene_id),
+            file_path=file_path,
+            is_primary=is_primary,
+        )
+        db.add(db_video)
+        db.commit()
+        db.refresh(db_video)
+        return db_video
+    except IntegrityError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def set_primary_scene_video(
+    db: Session, video_id: int
+) -> Optional[models.SceneVideo]:
+    """Set a video as primary for its scene, demoting any previous primary.
+
+    Returns None if the video is not found.
+    """
+    video = get_scene_video(db, video_id)
+    if not video:
+        return None
+
+    try:
+        if not video.is_primary:
+            current = (
+                db.query(models.SceneVideo)
+                .filter(
+                    models.SceneVideo.scene_id == video.scene_id,
+                    models.SceneVideo.is_primary.is_(True),
+                )
+                .first()
+            )
+            if current is not None:
+                current.is_primary = False
+                db.flush()
+
+            video.is_primary = True
+
+        db.commit()
+        db.refresh(video)
+        return video
+    except IntegrityError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+def delete_scene_video(db: Session, video_id: int) -> bool:
+    """Delete a video by ID. Returns True if deleted, False if missing.
+
+    Only the database row is removed; the caller is responsible for deleting
+    the associated video file from storage.
+    """
+    db_video = get_scene_video(db, video_id)
+    if not db_video:
+        return False
+
+    db.delete(db_video)
+    db.commit()
+    return True
+
+
+def _next_video_version(db: Session, scene_id: int) -> int:
+    """Return the next positive version for a scene's videos (server-side)."""
+    max_version = (
+        db.query(models.SceneVideo.version)
+        .filter(models.SceneVideo.scene_id == scene_id)
+        .order_by(models.SceneVideo.version.desc())
+        .first()
+    )
+    return (max_version[0] if max_version else 0) + 1
 # ---------------------------------------------------------------------------
 # Character & Environment CRUD (Milestone 05B)
 #

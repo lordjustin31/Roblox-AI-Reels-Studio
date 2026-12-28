@@ -207,6 +207,15 @@ class Scene(Base):
         order_by="SceneKeyframe.version",
     )
 
+    # One-to-many: a scene has many ordered video versions. Deleting a scene
+    # cascades to its videos.
+    videos = relationship(
+        "SceneVideo",
+        back_populates="scene",
+        cascade="all, delete-orphan",
+        order_by="SceneVideo.version",
+    )
+
     __table_args__ = (
         UniqueConstraint("story_id", "scene_number", name="uq_story_scene_number"),
         UniqueConstraint("story_id", "order_index", name="uq_story_order_index"),
@@ -644,6 +653,67 @@ class SceneKeyframe(Base):
         # Partial unique index: at most one primary keyframe per scene.
         Index(
             "uq_scene_keyframes_primary",
+            "scene_id",
+            unique=True,
+            sqlite_where=text("is_primary = 1"),
+        ),
+    )
+
+
+class SceneVideo(Base):
+    """A video version for a scene.
+
+    ``file_path`` stores a path relative to the configured asset root.
+    ``version`` is a positive integer, unique per scene. At most one video
+    per scene may be primary (partial unique index). ``status`` tracks the
+    video lifecycle: pending, generating, completed, failed.
+    ``duration_seconds`` is the video duration in seconds (optional until
+    generation completes).
+    """
+
+    __tablename__ = "scene_videos"
+
+    id = Column(Integer, primary_key=True, index=True)
+    scene_id = Column(
+        Integer,
+        ForeignKey("scenes.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    version = Column(Integer, nullable=False)
+    file_path = Column(Text, nullable=False)
+    duration_seconds = Column(Integer, nullable=True)
+    status = Column(String(20), nullable=False, default="pending")
+    is_primary = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    scene = relationship("Scene", back_populates="videos")
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["scene_id"],
+            ["scenes.id"],
+            ondelete="CASCADE",
+            name="fk_scene_videos_scene",
+        ),
+        UniqueConstraint("scene_id", "version", name="uq_scene_videos_version"),
+        CheckConstraint("version >= 1", name="ck_scene_videos_version"),
+        CheckConstraint(
+            "is_primary IN (0, 1)", name="ck_scene_videos_is_primary"
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'generating', 'completed', 'failed')",
+            name="ck_scene_videos_status",
+        ),
+        # Partial unique index: at most one primary video per scene.
+        Index(
+            "uq_scene_videos_primary",
             "scene_id",
             unique=True,
             sqlite_where=text("is_primary = 1"),
