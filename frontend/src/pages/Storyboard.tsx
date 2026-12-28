@@ -24,6 +24,7 @@ import {
   keyframeFileUrl,
   ApiError,
 } from '@/api/client';
+import { SceneVideoManager } from '@/components/SceneVideoManager';
 import './Story.css';
 
 export function Storyboard() {
@@ -625,6 +626,7 @@ export function Storyboard() {
                               </>
                             )}
                             </div>
+                            <SceneVideoManager sceneId={scene.id} />
                         </div>
 
                         <div style={{ marginTop: 16, display: 'flex', justifyContent: 'flex-end' }}>

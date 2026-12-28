@@ -33,6 +33,11 @@ export const API_CONFIG = {
     SCENE_KEYFRAME_DELETE: (keyframeId: number) => `/api/scene-keyframes/${keyframeId}`,
     SCENE_KEYFRAME_FILE: (keyframeId: number) => `/api/scene-keyframes/${keyframeId}/file`,
      SCENE_KEYFRAME_GENERATE: (sceneId: number) => `/api/scenes/${sceneId}/keyframes/generate`,
+     SCENE_VIDEOS: (sceneId: number) => `/api/scenes/${sceneId}/videos`,
+     SCENE_VIDEO_UPLOAD: (sceneId: number) => `/api/scenes/${sceneId}/videos/upload`,
+     SCENE_VIDEO_SET_PRIMARY: (videoId: number) => `/api/scene-videos/${videoId}/primary`,
+     SCENE_VIDEO_DELETE: (videoId: number) => `/api/scene-videos/${videoId}`,
+     SCENE_VIDEO_FILE: (videoId: number) => `/api/scene-videos/${videoId}/file`,
   } as const,
 };
 

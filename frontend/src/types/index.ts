@@ -230,6 +230,12 @@ export interface StorySaveRequest {
 }
 
 // ---------------------------------------------------------------------------
+// Scene video types (matching backend scene_video model)
+// ---------------------------------------------------------------------------
+
+// Scene video types consolidated below
+
+// ---------------------------------------------------------------------------
 // AI asset extraction types (matching backend ai/asset_extractor.py)
 // ---------------------------------------------------------------------------
 
@@ -381,4 +387,27 @@ export interface DashboardStats {
   totalProjects: number;
   videosGenerated: number;
   draftProjects: number;
+}
+
+// ---------------------------------------------------------------------------
+// Scene video types (matching backend schemas.py SceneVideo*)
+// ---------------------------------------------------------------------------
+
+export type SceneVideoStatus = 'pending' | 'generating' | 'completed' | 'failed';
+
+export interface SceneVideoResponse {
+  id: number;
+  scene_id: number;
+  version: number;
+  file_path: string;
+  duration_seconds: number | null;
+  status: SceneVideoStatus;
+  is_primary: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SceneVideoListResponse {
+  videos: SceneVideoResponse[];
+  total: number;
 }

@@ -35,7 +35,8 @@ import type {
   SceneKeyframeResponse,
   SceneKeyframeListResponse,
    SceneKeyframeGenerateResponse,
-
+   SceneVideoResponse,
+   SceneVideoListResponse,
 } from '@/types';
 
 export class ApiError extends Error {
@@ -65,7 +66,7 @@ async function request<T = unknown>(
 
   const headers: Record<string, string> = Object.assign(
     {},
-    { 'Content-Type': 'application/json' },
+    options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' },
     options.headers as Record<string, string>
   );
 
@@ -112,12 +113,22 @@ export async function get<T = unknown>(endpoint: string): Promise<T> {
  */
 export async function post<T = unknown>(
   endpoint: string,
-  body?: unknown
+  body?: unknown,
+  isFormData = false
 ): Promise<T> {
-  return request<T>(endpoint, {
+  const init: RequestInit = {
     method: 'POST',
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  };
+
+  if (body !== undefined) {
+    if (isFormData || body instanceof FormData) {
+      init.body = body as BodyInit;
+    } else {
+      init.body = JSON.stringify(body);
+    }
+  }
+
+  return request<T>(endpoint, init);
 }
 
 /**
@@ -530,4 +541,36 @@ export async function generateSceneKeyframe(
     API_CONFIG.ENDPOINTS.SCENE_KEYFRAME_GENERATE(sceneId),
     {}
   );
+}
+
+export async function fetchSceneVideos(sceneId: number): Promise<SceneVideoListResponse> {
+  return get<SceneVideoListResponse>(API_CONFIG.ENDPOINTS.SCENE_VIDEOS(sceneId));
+}
+
+export async function uploadSceneVideo(
+  sceneId: number,
+  file: File,
+): Promise<SceneVideoResponse> {
+  const formData = new FormData();
+  formData.append('file', file);
+  return post<SceneVideoResponse>(
+    API_CONFIG.ENDPOINTS.SCENE_VIDEO_UPLOAD(sceneId),
+    formData
+  );
+}
+
+export async function setVideoPrimary(
+  videoId: number,
+): Promise<void> {
+  await put(API_CONFIG.ENDPOINTS.SCENE_VIDEO_SET_PRIMARY(videoId), {});
+}
+
+export async function deleteSceneVideo(
+  videoId: number,
+): Promise<void> {
+  await del(API_CONFIG.ENDPOINTS.SCENE_VIDEO_DELETE(videoId));
+}
+
+export function videoFileUrl(videoId: number): string {
+  return `${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.SCENE_VIDEO_FILE(videoId)}`;
 }
