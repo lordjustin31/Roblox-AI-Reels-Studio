@@ -1,5 +1,6 @@
 """Pydantic schemas for project, story, and scene validation and API contracts."""
 
+from enum import Enum
 from datetime import datetime
 from typing import Optional, List, Literal
 from pydantic import BaseModel, Field, field_validator
@@ -826,4 +827,74 @@ class SceneVideoListResponse(BaseModel):
     """Schema for listing videos belonging to a scene."""
 
     videos: List[SceneVideoResponse]
+    total: int
+# ---------------------------------------------------------------------------
+# Video Generation Job Schemas (Milestone 05F-4D-A)
+# ---------------------------------------------------------------------------
+
+
+class VideoGenerationJobStatus(str, Enum):
+    PENDING = "pending"
+    SUBMITTING = "submitting"
+    SUBMISSION_UNKNOWN = "submission_unknown"
+    GENERATING = "generating"
+    DOWNLOADING = "downloading"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class VideoGenerationJobBase(BaseModel):
+    provider: str = Field(default="mock", min_length=1, max_length=50)
+    model_id: Optional[str] = Field(None, max_length=100)
+    prompt: str = Field(..., min_length=1, description="Generation prompt")
+    max_retries: int = Field(default=3, ge=0, description="Maximum automatic retries")
+    idempotency_key: Optional[str] = Field(None, max_length=64, description="Optional idempotency key")
+
+
+class VideoGenerationJobCreate(VideoGenerationJobBase):
+    """Schema for creating a new video generation job."""
+    pass
+
+
+class VideoGenerationJobUpdate(BaseModel):
+    """Schema for updating permitted job fields."""
+    status: Optional[VideoGenerationJobStatus] = None
+    provider_job_id: Optional[str] = Field(None, max_length=255)
+    attempt_count: Optional[int] = Field(None, ge=0)
+    automatic_retry_count: Optional[int] = Field(None, ge=0)
+    manual_retry_count: Optional[int] = Field(None, ge=0)
+    available_at: Optional[datetime] = None
+    error_message: Optional[str] = None
+    scene_video_id: Optional[int] = None
+
+
+class VideoGenerationJobResponse(BaseModel):
+    """Schema returned to the client for a single video generation job."""
+    id: int
+    scene_id: int
+    provider: str
+    model_id: Optional[str]
+    prompt: str
+    provider_job_id: Optional[str]
+    status: VideoGenerationJobStatus
+    attempt_count: int
+    automatic_retry_count: int
+    max_retries: int
+    manual_retry_count: int
+    available_at: datetime
+    fencing_token: int
+    error_message: Optional[str]
+    scene_video_id: Optional[int]
+    idempotency_key: Optional[str]
+    payload_fingerprint: Optional[str]
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class VideoGenerationJobListResponse(BaseModel):
+    """Schema for paginated video generation job listing."""
+    jobs: List[VideoGenerationJobResponse] = Field(default_factory=list)
     total: int

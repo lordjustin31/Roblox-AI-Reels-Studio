@@ -1,5 +1,6 @@
 """CRUD operations for Project management in SQLite."""
 
+import hashlib
 from typing import List, Optional
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
@@ -2093,3 +2094,177 @@ def delete_scene_keyframe(db, keyframe_id: int) -> bool:
     db.delete(db_keyframe)
     db.commit()
     return True
+# ---------------------------------------------------------------------------
+# Video Generation Job CRUD (Milestone 05F-4D-A)
+# ---------------------------------------------------------------------------
+
+
+def _compute_payload_fingerprint(
+    scene_id: int,
+    prompt: str,
+    duration_seconds: Optional[int] = None,
+    provider: str = "mock",
+    model_id: Optional[str] = None,
+) -> str:
+    """Compute a deterministic, canonical SHA-256 fingerprint of the generation payload.
+
+    Includes scene_id, prompt, duration_seconds, provider, and model_id.
+    Extensible for future keyframe identifiers.
+    """
+    clean_prompt = (prompt or "").strip()
+    clean_provider = (provider or "mock").strip().lower()
+    clean_model = (model_id or "").strip()
+    dur = int(duration_seconds) if duration_seconds is not None else 0
+
+    # Deterministic canonical serialization format
+    canonical_str = f"scene_id:{scene_id}|provider:{clean_provider}|model_id:{clean_model}|duration:{dur}|prompt:{clean_prompt}"
+    return hashlib.sha256(canonical_str.encode("utf-8")).hexdigest()
+
+
+def get_video_generation_job(db: Session, job_id: int) -> Optional[models.VideoGenerationJob]:
+    """Retrieve a single video generation job by its ID."""
+    return (
+        db.query(models.VideoGenerationJob)
+        .filter(models.VideoGenerationJob.id == job_id)
+        .first()
+    )
+
+
+def get_scene_video_generation_jobs(
+    db: Session, scene_id: int, skip: int = 0, limit: int = 100
+) -> List[models.VideoGenerationJob]:
+    """List video generation jobs for a scene, ordered by creation time descending."""
+    return (
+        db.query(models.VideoGenerationJob)
+        .filter(models.VideoGenerationJob.scene_id == scene_id)
+        .order_by(models.VideoGenerationJob.created_at.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+
+
+def get_video_generation_job_by_idempotency_key(
+    db: Session, scene_id: int, idempotency_key: str
+) -> Optional[models.VideoGenerationJob]:
+    """Retrieve a video generation job by scene ID and idempotency key."""
+    if not idempotency_key:
+        return None
+    return (
+        db.query(models.VideoGenerationJob)
+        .filter(
+            models.VideoGenerationJob.scene_id == scene_id,
+            models.VideoGenerationJob.idempotency_key == idempotency_key,
+        )
+        .first()
+    )
+
+
+def create_video_generation_job(
+    db: Session,
+    scene_id: int,
+    job_in: schemas.VideoGenerationJobCreate,
+    duration_seconds: Optional[int] = None,
+) -> models.VideoGenerationJob:
+    """Create a new video generation job for a scene.
+
+    Safely handles duplicate idempotency keys by rolling back the transaction
+    and returning the existing record if the payload fingerprint matches,
+    or raising ValueError/HTTP conflict if the payload differs.
+    """
+    fingerprint = _compute_payload_fingerprint(
+        scene_id=scene_id,
+        prompt=job_in.prompt,
+        duration_seconds=duration_seconds,
+        provider=job_in.provider,
+        model_id=job_in.model_id,
+    )
+
+    if job_in.idempotency_key:
+        existing = get_video_generation_job_by_idempotency_key(
+            db, scene_id, job_in.idempotency_key
+        )
+        if existing is not None:
+            if existing.payload_fingerprint == fingerprint:
+                return existing
+            raise ValueError("Idempotency key reused with a conflicting payload")
+
+    db_job = models.VideoGenerationJob(
+        scene_id=scene_id,
+        provider=job_in.provider,
+        model_id=job_in.model_id,
+        prompt=job_in.prompt,
+        max_retries=job_in.max_retries,
+        idempotency_key=job_in.idempotency_key,
+        payload_fingerprint=fingerprint,
+        status="pending",
+        attempt_count=0,
+        automatic_retry_count=0,
+        manual_retry_count=0,
+        fencing_token=0,
+    )
+
+    try:
+        db.add(db_job)
+        db.commit()
+        db.refresh(db_job)
+        return db_job
+    except IntegrityError as exc:
+        db.rollback()
+        if job_in.idempotency_key:
+            existing = get_video_generation_job_by_idempotency_key(
+                db, scene_id, job_in.idempotency_key
+            )
+            if existing is not None:
+                if existing.payload_fingerprint == fingerprint:
+                    return existing
+                raise ValueError("Idempotency key reused with a conflicting payload") from exc
+        raise
+
+
+def update_video_generation_job_fields(
+    db: Session,
+    job_id: int,
+    job_update: schemas.VideoGenerationJobUpdate,
+) -> Optional[models.VideoGenerationJob]:
+    """Update permitted mutable fields on a video generation job.
+
+    Protects immutable identifiers, worker ownership, and fencing tokens.
+    Validates that a linked SceneVideo belongs to the same scene as the job.
+    """
+    db_job = get_video_generation_job(db, job_id)
+    if not db_job:
+        return None
+
+    update_data = job_update.model_dump(exclude_unset=True)
+
+    # Validate scene_video_id ownership if provided
+    if "scene_video_id" in update_data and update_data["scene_video_id"] is not None:
+        video_id = update_data["scene_video_id"]
+        video = db.query(models.SceneVideo).filter(models.SceneVideo.id == video_id).first()
+        if not video or video.scene_id != db_job.scene_id:
+            raise ValueError("Linked SceneVideo must exist and belong to the same scene")
+
+    # Allowed mutable fields explicit whitelist
+    allowed_fields = {
+        "status",
+        "provider_job_id",
+        "attempt_count",
+        "automatic_retry_count",
+        "manual_retry_count",
+        "available_at",
+        "error_message",
+        "scene_video_id",
+    }
+
+    for field, value in update_data.items():
+        if field in allowed_fields:
+            setattr(db_job, field, value)
+
+    try:
+        db.commit()
+        db.refresh(db_job)
+        return db_job
+    except IntegrityError:
+        db.rollback()
+        raise

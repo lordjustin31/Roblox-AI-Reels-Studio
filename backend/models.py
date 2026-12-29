@@ -207,6 +207,20 @@ class Scene(Base):
         order_by="SceneKeyframe.version",
     )
 
+    videos = relationship(
+        "SceneVideo",
+        back_populates="scene",
+        cascade="all, delete-orphan",
+        order_by="SceneVideo.version",
+    )
+
+    generation_jobs = relationship(
+        "VideoGenerationJob",
+        back_populates="scene",
+        cascade="all, delete-orphan",
+        order_by="VideoGenerationJob.created_at",
+    )
+
     # One-to-many: a scene has many ordered video versions. Deleting a scene
     # cascades to its videos.
     videos = relationship(
@@ -717,5 +731,94 @@ class SceneVideo(Base):
             "scene_id",
             unique=True,
             sqlite_where=text("is_primary = 1"),
+        ),
+    )
+class VideoGenerationJob(Base):
+    """An asynchronous video generation job for a scene."""
+
+    __tablename__ = "video_generation_jobs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    scene_id = Column(
+        Integer,
+        ForeignKey("scenes.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    provider = Column(String(50), nullable=False, default="mock")
+    model_id = Column(String(100), nullable=True)
+    prompt = Column(Text, nullable=False)
+    provider_job_id = Column(String(255), nullable=True, index=True)
+    status = Column(String(20), nullable=False, default="pending")
+    attempt_count = Column(Integer, nullable=False, default=0)
+    automatic_retry_count = Column(Integer, nullable=False, default=0)
+    max_retries = Column(Integer, nullable=False, default=3)
+    manual_retry_count = Column(Integer, nullable=False, default=0)
+    available_at = Column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    locked_by = Column(String(100), nullable=True)
+    locked_until = Column(DateTime(timezone=True), nullable=True)
+    fencing_token = Column(Integer, nullable=False, default=0)
+    error_message = Column(Text, nullable=True)
+    scene_video_id = Column(
+        Integer,
+        ForeignKey("scene_videos.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    idempotency_key = Column(String(64), nullable=True, index=True)
+    payload_fingerprint = Column(String(64), nullable=True)
+    created_at = Column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    scene = relationship("Scene", back_populates="generation_jobs")
+    scene_video = relationship("SceneVideo")
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["scene_id"],
+            ["scenes.id"],
+            ondelete="CASCADE",
+            name="fk_video_generation_jobs_scene",
+        ),
+        ForeignKeyConstraint(
+            ["scene_video_id"],
+            ["scene_videos.id"],
+            ondelete="SET NULL",
+            name="fk_video_generation_jobs_scene_video",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'submitting', 'submission_unknown', 'generating', 'downloading', 'completed', 'failed', 'cancelled')",
+            name="ck_video_generation_jobs_status",
+        ),
+        CheckConstraint("attempt_count >= 0", name="ck_video_generation_jobs_attempt_count"),
+        CheckConstraint(
+            "automatic_retry_count >= 0", name="ck_video_generation_jobs_auto_retry_count"
+        ),
+        CheckConstraint("max_retries >= 0", name="ck_video_generation_jobs_max_retries"),
+        CheckConstraint(
+            "manual_retry_count >= 0", name="ck_video_generation_jobs_manual_retry_count"
+        ),
+        CheckConstraint("fencing_token >= 0", name="ck_video_generation_jobs_fencing_token"),
+        # Partial unique index for idempotency key per scene when not null
+        Index(
+            "uq_video_generation_jobs_scene_idempotency",
+            "scene_id",
+            "idempotency_key",
+            unique=True,
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+        ),
+        Index(
+            "idx_video_generation_jobs_queue",
+            "status",
+            "available_at",
         ),
     )
