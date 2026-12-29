@@ -2268,3 +2268,185 @@ def update_video_generation_job_fields(
     except IntegrityError:
         db.rollback()
         raise
+
+# ---------------------------------------------------------------------------
+# Worker Queue CRUD Functions (Milestone 05F-4D-B)
+# ---------------------------------------------------------------------------
+
+
+def claim_pending_job(
+    db: Session, worker_id: str, lease_duration_seconds: int = 30
+) -> Optional[models.VideoGenerationJob]:
+    """Atomically claim one eligible pending job using a short BEGIN IMMEDIATE transaction.
+
+    Increments attempt_count and fencing_token by 1, sets status='generating',
+    records locked_by and available_at, and sets locked_until.
+    """
+    from sqlalchemy import text
+    from datetime import datetime, timezone, timedelta
+
+    db.execute(text("BEGIN IMMEDIATE"))
+
+    job = (
+        db.query(models.VideoGenerationJob)
+        .filter(models.VideoGenerationJob.status == "pending")
+        .order_by(models.VideoGenerationJob.available_at.asc(), models.VideoGenerationJob.created_at.asc())
+        .with_for_update(skip_locked=True)
+        .first()
+    )
+
+    if not job:
+        db.commit()
+        return None
+
+    now = datetime.now()
+    job.status = "generating"
+    job.locked_by = worker_id
+    job.fencing_token += 1
+    job.attempt_count += 1
+    job.available_at = now
+    job.locked_until = now + timedelta(seconds=lease_duration_seconds)
+    job.updated_at = now
+
+    db.commit()
+    db.refresh(job)
+    return job
+
+
+def heartbeat_job(
+    db: Session, job_id: int, worker_id: str, fencing_token: int, lease_extension_seconds: int = 30
+) -> Optional[models.VideoGenerationJob]:
+    """Extend lease for an actively generating job with strict ownership and fencing validation.
+
+    Does NOT increment fencing_token. Validates job_id, locked_by, fencing_token,
+    and ensures lease has not expired.
+    """
+    from datetime import datetime, timezone, timedelta
+
+    db_job = get_video_generation_job(db, job_id)
+    if not db_job:
+        return None
+
+    now = datetime.now()
+    if (
+        db_job.status != "generating"
+        or db_job.locked_by != worker_id
+        or db_job.fencing_token != fencing_token
+        or not db_job.locked_until
+        or db_job.locked_until <= now
+    ):
+        return None
+
+    db_job.available_at = now
+    db_job.locked_until = now + timedelta(seconds=lease_extension_seconds)
+    db_job.updated_at = now
+
+    db.commit()
+    db.refresh(db_job)
+    return db_job
+
+
+def complete_video_generation_job(
+    db: Session,
+    job_id: int,
+    worker_id: str,
+    fencing_token: int,
+    scene_video_id: Optional[int] = None,
+    error_message: Optional[str] = None,
+) -> Optional[models.VideoGenerationJob]:
+    """Finalize a job as completed or failed with strict fencing token and ownership validation."""
+    from datetime import datetime, timezone
+
+    db_job = get_video_generation_job(db, job_id)
+    if not db_job:
+        return None
+
+    now = datetime.now()
+    if (
+        db_job.locked_by != worker_id
+        or db_job.fencing_token != fencing_token
+    ):
+        return None
+
+    if scene_video_id is not None:
+        video = db.query(models.SceneVideo).filter(models.SceneVideo.id == scene_video_id).first()
+        if not video or video.scene_id != db_job.scene_id:
+            raise ValueError("Linked SceneVideo must exist and belong to the same scene")
+        db_job.scene_video_id = scene_video_id
+
+    if error_message:
+        db_job.status = "failed"
+        db_job.error_message = error_message
+    else:
+        db_job.status = "completed"
+
+    db_job.locked_by = None
+    db_job.locked_until = None
+    db_job.updated_at = now
+
+    db.commit()
+    db.refresh(db_job)
+    return db_job
+
+
+def fail_video_generation_job(
+    db: Session,
+    job_id: int,
+    worker_id: str,
+    fencing_token: int,
+    error_message: str,
+) -> Optional[models.VideoGenerationJob]:
+    """Convenience wrapper to fail a job with ownership checks."""
+    return complete_video_generation_job(
+        db, job_id, worker_id, fencing_token, error_message=error_message
+    )
+
+
+def recover_expired_leases(db: Session) -> int:
+    """Sweep for expired generating jobs and handle lease recovery or retry exhaustion.
+
+    - submission_unknown jobs are NEVER auto-resubmitted; left for manual review.
+    - If automatic_retry_count < max_retries, increments automatic_retry_count and returns to 'pending'.
+    - If automatic_retry_count >= max_retries, transitions to 'failed'.
+    Returns the count of recovered/failed jobs.
+    """
+    from datetime import datetime, timezone
+    from sqlalchemy import text
+
+    db.execute(text("BEGIN IMMEDIATE"))
+    now = datetime.now()
+
+    expired_jobs = (
+        db.query(models.VideoGenerationJob)
+        .filter(
+            models.VideoGenerationJob.status == "generating",
+            models.VideoGenerationJob.locked_until.isnot(None),
+            models.VideoGenerationJob.locked_until <= now,
+        )
+        .all()
+    )
+
+    recovered_count = 0
+    for job in expired_jobs:
+        if job.status == "submission_unknown":
+            continue
+
+        if job.automatic_retry_count < job.max_retries:
+            job.automatic_retry_count += 1
+            job.status = "pending"
+            job.locked_by = None
+            job.locked_until = None
+            # job.available_at = None
+            job.error_message = f"Lease expired while generating (auto retry {job.automatic_retry_count}/{job.max_retries})"
+            job.updated_at = now
+        else:
+            job.status = "failed"
+            job.locked_by = None
+            job.locked_until = None
+            # job.available_at = None
+            job.error_message = f"Max retries ({job.max_retries}) exceeded due to lease expiration"
+            job.updated_at = now
+        recovered_count += 1
+
+    db.commit()
+    return recovered_count
