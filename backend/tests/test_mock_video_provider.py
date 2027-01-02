@@ -298,6 +298,46 @@ def test_12_receipt_consumption_rolled_back_on_status_update_failure(tmp_path, m
     monkeypatch.setattr(ai.video_validator, "validate_video_file", lambda path: True)
     receipt = provider.validate_video_with_ffmpeg(str(artifact), task_id=task.id)
 
+
+def test_13_explicit_empty_string_ffmpeg_override_is_forwarded(tmp_path, monkeypatch):
+    """An explicit empty-string ffmpeg_path must be forwarded, not replaced by provider setting."""
+    import ai.video_validator
+
+    db_file = tmp_path / "data" / "provider_state.db"
+    provider = MockVideoProvider(
+        db_path=str(db_file), ffmpeg_path="provider-configured-ffmpeg"
+    )
+
+    artifact = tmp_path / "outputs" / "empty_override.mp4"
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_bytes(b"\x00\x00\x00\x18ftypisom")
+
+    task = provider.create_or_get_task("empty-override-key", "fp-empty", "prompt")
+    provider.update_task_status(task.id, "generating")
+
+    captured = {}
+
+    def mock_validate(canonical_path, ffmpeg_path=None, **kwargs):
+        captured["canonical_path"] = canonical_path
+        captured["ffmpeg_path"] = ffmpeg_path
+        return True
+
+    monkeypatch.setattr(ai.video_validator, "validate_video_file", mock_validate)
+
+    receipt = provider.validate_video_with_ffmpeg(
+        str(artifact),
+        allowed_output_dir=str(tmp_path),
+        task_id=task.id,
+        ffmpeg_path="",
+    )
+
+    assert receipt is not None
+    assert "canonical_path" in captured
+    assert captured["canonical_path"] == str(artifact.resolve())
+    assert "ffmpeg_path" in captured
+    assert captured["ffmpeg_path"] == ""
+    assert captured["ffmpeg_path"] != "provider-configured-ffmpeg"
+
     # Verify initial persisted state in a fresh session: consumed=False
     s0 = provider.SessionLocal()
     try:
@@ -330,6 +370,7 @@ def test_12_receipt_consumption_rolled_back_on_status_update_failure(tmp_path, m
             "completed",
             result_path=str(artifact),
             trusted_validation=receipt,
+            allowed_output_dir=str(tmp_path),
         )
 
     # 6 & 7. Verify persisted database state using a fresh session

@@ -90,6 +90,11 @@ class AppSettings:
                 f"MAX_VIDEO_UPLOAD_BYTES must be a positive integer, got {self.max_video_upload_bytes}"
             )
 
+        # Optional explicit path to the FFmpeg executable. If unset or empty,
+        # defaults to None which falls back to system PATH resolution.
+        raw_ffmpeg_path = os.getenv("FFMPEG_PATH", "").strip().strip("\"'")
+        self.ffmpeg_path: Optional[str] = raw_ffmpeg_path if raw_ffmpeg_path else None
+
     def __repr__(self) -> str:  # pragma: no cover - debug only
         return (
             f"AppSettings(asset_storage_root={str(self.asset_storage_root)!r}, "

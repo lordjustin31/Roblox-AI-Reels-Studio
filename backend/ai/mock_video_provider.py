@@ -129,8 +129,9 @@ class MockVideoProvider:
     WAL verification, and atomic task operations.
     """
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, db_path: Optional[str] = None, ffmpeg_path: Optional[str] = None):
         self.db_path = os.path.abspath(db_path or DEFAULT_DB_PATH)
+        self.ffmpeg_path = ffmpeg_path
         self.data_dir = os.path.dirname(self.db_path)
         self.flag_path = os.path.join(self.data_dir, "provider_initialized.flag")
         self.lock_path = os.path.join(self.data_dir, "provider_init.lock")
@@ -514,12 +515,18 @@ class MockVideoProvider:
         result_path: str,
         allowed_output_dir: Optional[str] = None,
         task_id: Optional[int] = None,
+        ffmpeg_path: Optional[str] = None,
     ) -> TrustedFFmpegReceipt:
         """Run actual FFmpeg decoding and return an opaque, non-transferable receipt."""
         from ai.video_validator import validate_video_file
 
         canonical_path, file_hash = self.validate_artifact_integrity(result_path, allowed_output_dir)
-        if validate_video_file(canonical_path) is not True:
+        effective_ffmpeg = ffmpeg_path if ffmpeg_path is not None else self.ffmpeg_path
+        if effective_ffmpeg is not None:
+            is_valid = validate_video_file(canonical_path, ffmpeg_path=effective_ffmpeg)
+        else:
+            is_valid = validate_video_file(canonical_path)
+        if is_valid is not True:
             raise ValueError("FFmpeg validation did not return success.")
         nonce = uuid.uuid4().hex
         db = self.SessionLocal()

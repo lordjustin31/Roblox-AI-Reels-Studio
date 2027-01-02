@@ -14,12 +14,13 @@ Responsibilities:
 
 from __future__ import annotations
 
-import os
 import math
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
-from typing import Optional, List
+from typing import List, Optional
 
 
 class VideoValidationError(Exception):
@@ -45,14 +46,46 @@ class VideoDecodeError(VideoValidationError):
 def resolve_ffmpeg_path(ffmpeg_path: Optional[str] = None) -> str:
     """Resolve the FFmpeg executable path.
 
-    Checks the explicit parameter first, then searches the system PATH via shutil.which.
-    Raises FFmpegNotFoundError if FFmpeg cannot be located.
+    Checks the explicit parameter first, then configured FFMPEG_PATH from AppSettings
+    (if available), and finally searches the system PATH via shutil.which.
+    Raises FFmpegNotFoundError if FFmpeg cannot be located or is not valid.
     """
-    if ffmpeg_path:
-        path = Path(ffmpeg_path)
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path.resolve())
-        raise FFmpegNotFoundError(f"Explicitly provided FFmpeg executable is not valid or executable: {ffmpeg_path}")
+    target = ffmpeg_path
+    if target is None:
+        try:
+            from config import settings
+            target = getattr(settings, "ffmpeg_path", None)
+        except ImportError:
+            target = None
+
+    if target is not None:
+        if not isinstance(target, (str, Path)):
+            raise FFmpegNotFoundError(
+                "Explicitly provided FFmpeg executable is not valid or executable."
+            )
+        cleaned = str(target).strip().strip("\"'")
+        if not cleaned:
+            # Empty or whitespace-only target falls through to system PATH lookup
+            target = None
+        else:
+            p = Path(cleaned)
+            # Direct regular file check
+            if p.is_file():
+                if sys.platform != "win32" and not os.access(p, os.X_OK):
+                    raise FFmpegNotFoundError(
+                        "Explicitly provided FFmpeg executable is not valid or executable."
+                    )
+                return str(p.resolve())
+
+            # Windows PATHEXT resolution (e.g. path specified without .exe extension)
+            # or lookup for commands located in PATH
+            which_resolved = shutil.which(cleaned)
+            if which_resolved and Path(which_resolved).is_file():
+                return str(Path(which_resolved).resolve())
+
+            raise FFmpegNotFoundError(
+                "Explicitly provided FFmpeg executable is not valid or executable."
+            )
 
     resolved = shutil.which("ffmpeg")
     if resolved:
@@ -92,11 +125,11 @@ def validate_video_file(
         raise ValueError("timeout_seconds must be a finite, positive number greater than zero.")
 
     if not path.exists():
-        raise InvalidVideoInputError(f"Video input file does not exist: {path}")
+        raise InvalidVideoInputError("Video input file does not exist.")
     if not path.is_file():
-        raise InvalidVideoInputError(f"Video input path must be a regular file, not a directory: {path}")
+        raise InvalidVideoInputError("Video input path must be a regular file, not a directory.")
     if path.stat().st_size == 0:
-        raise InvalidVideoInputError(f"Video input file is empty: {path}")
+        raise InvalidVideoInputError("Video input file is empty.")
 
     executable = resolve_ffmpeg_path(ffmpeg_path)
 
@@ -124,20 +157,26 @@ def validate_video_file(
             timeout=timeout_seconds,
             check=False,
         )
-    except subprocess.TimeoutExpired as exc:
+    except subprocess.TimeoutExpired:
         raise FFmpegTimeoutError(
-            f"FFmpeg decoding timed out after {timeout_seconds} seconds for video: {path}"
-        ) from exc
-    except (OSError, ValueError) as exc:
+            f"FFmpeg decoding timed out after {timeout_seconds} seconds."
+        ) from None
+    except (OSError, ValueError):
+        # ``from None`` suppresses the exception chain from being displayed in
+        # tracebacks, but the original exception may still be reachable via
+        # ``__context__``.  We therefore ensure the public message contains no
+        # sensitive details and rely on ``from None`` only for traceback hygiene.
         raise FFmpegNotFoundError(
-            f"Failed to execute FFmpeg binary at '{executable}': {exc}"
-        ) from exc
+            "Failed to execute FFmpeg binary."
+        ) from None
 
     if result.returncode != 0:
-        stderr_output = result.stderr.decode("utf-8", errors="replace").strip()
+        # Never expose raw FFmpeg stderr in the public message: it may contain
+        # host paths (input, executable, temp files, siblings) that are not
+        # guaranteed to match the exact sanitization candidates.  Return code
+        # is the only diagnostic surfaced publicly; stderr is discarded.
         raise VideoDecodeError(
-            f"FFmpeg decoding failed with return code {result.returncode} for video '{path}'. "
-            f"Stderr diagnostics: {stderr_output or '<none>'}"
+            f"FFmpeg decoding failed with return code {result.returncode}."
         )
 
     return True
