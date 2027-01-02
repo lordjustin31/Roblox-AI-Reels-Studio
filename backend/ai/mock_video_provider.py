@@ -7,6 +7,8 @@ import hashlib
 import os
 import shutil
 import logging
+import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
 
@@ -17,9 +19,11 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    Boolean,
     CheckConstraint,
     Index,
     text,
+    update,
 )
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from sqlalchemy.exc import IntegrityError, DatabaseError
@@ -69,8 +73,56 @@ class ProviderMetadataModel(ProviderBase):
     value = Column(String(255), nullable=False)
 
 
+class ProviderValidationAttestation(ProviderBase):
+    """Authoritative, server-side evidence that FFmpeg decoding succeeded for an artifact.
+
+    Only ``validate_video_with_ffmpeg`` may insert a row. Ordinary callers cannot
+    fabricate a valid attestation because the nonce is generated internally and the
+    row is created inside the same transaction that confirms successful decoding.
+
+    Fields bind the evidence to:
+    - canonical_path  (exact artifact path validated)
+    - sha256          (content fingerprint of the validated artifact)
+    - task_id         (provider task the validation belongs to)
+    - nonce           (unguessable one-time-use token)
+    - consumed        (set True when the attestation authorizes completion)
+
+    A completed task consumes its attestation so the same evidence cannot be
+    reused to authorize a second task or a retry.
+    """
+
+    __tablename__ = "provider_validation_attestations"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(Integer, nullable=False, index=True)
+    canonical_path = Column(Text, nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    nonce = Column(String(64), nullable=False)
+    consumed = Column(Boolean, nullable=False, default=False)
+    created_at = Column(String(32), nullable=False)
+
+    __table_args__ = (
+        Index("idx_attestations_task_nonce", "task_id", "nonce", unique=True),
+    )
+
+
 def _get_utc_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+@dataclass(frozen=True)
+class TrustedFFmpegReceipt:
+    """Opaque, in-process evidence that FFmpeg decoding succeeded for an artifact.
+
+    Not a dict: cannot be fabricated by ordinary callers passing arbitrary
+    dictionaries. Carries a random nonce so equality/reuse across artifacts
+    or tasks is detectable.
+    """
+    canonical_path: str
+    sha256: str
+    returncode: int
+    task_id: int
+    nonce: str
 
 class MockVideoProvider:
     """Manages the isolated provider state database, crash-safe initialization,
@@ -331,6 +383,7 @@ class MockVideoProvider:
         result_path: Optional[str] = None,
         error_message: Optional[str] = None,
         allowed_output_dir: Optional[str] = None,
+        trusted_validation: Optional[dict] = None,
     ) -> ProviderTaskModel:
         """Update task status following explicit state transition rules and completion validation.
 
@@ -364,32 +417,132 @@ class MockVideoProvider:
             if new_status == "completed":
                 if not result_path:
                     raise ValueError("result_path is required when marking task completed.")
-                # Perform path and integrity validation (FAIL CLOSED: FFmpeg decoding deferred)
-                try:
-                    validated_path, file_hash = self.validate_artifact_integrity(result_path, allowed_output_dir)
-                except Exception:
-                    db.rollback()
-                    raise
-
-                # In this isolated provider foundation without active FFmpeg workflow integration,
-                # normal client-triggered direct completion without internal validator receipt fails closed.
-                db.rollback()
-                raise NotImplementedError(
-                    "Direct task completion requires internal validator boundary / FFmpeg workflow integration; "
-                    "completion fails closed by default."
+                validated_path, file_hash = self.validate_artifact_integrity(result_path, allowed_output_dir)
+                self._require_trusted_ffmpeg_receipt(
+                    trusted_validation, validated_path, file_hash, task_id, db=db
                 )
+                task_result_path = validated_path
+            else:
+                task_result_path = task.result_path
 
-            if error_message:
-                task.error_message = error_message
-
-            task.status = new_status
-            task.updated_at = self._get_monotonic_updated_at(db, task_id)
+            update_task_stmt = (
+                update(ProviderTaskModel)
+                .where(
+                    ProviderTaskModel.id == task_id,
+                    ProviderTaskModel.status == current,
+                )
+                .values(
+                    status=new_status,
+                    result_path=task_result_path,
+                    error_message=error_message if error_message else task.error_message,
+                    updated_at=self._get_monotonic_updated_at(db, task_id),
+                )
+            )
+            task_res = db.execute(update_task_stmt)
+            if task_res.rowcount != 1:
+                raise ValueError(f"Task with ID {task_id} was updated concurrently from status '{current}'.")
 
             db.commit()
+            db.expire(task)
             db.refresh(task)
             return task
+        except Exception:
+            db.rollback()
+            raise
         finally:
             db.close()
+
+    def _require_trusted_ffmpeg_receipt(
+        self,
+        receipt,
+        canonical_path,
+        file_hash,
+        task_id=None,
+        db=None,
+    ):
+        """Validate and atomically consume a provider attestation.
+
+        When ``db`` is supplied, the check-and-consume happens inside the caller's
+        active transaction so concurrent receipt consumption cannot succeed twice.
+        """
+        if not isinstance(receipt, TrustedFFmpegReceipt):
+            raise NotImplementedError(
+                'Direct task completion requires a trusted FFmpeg validation receipt '
+                '(a TrustedFFmpegReceipt instance, not a dict).'
+            )
+        own_session = db is None
+        if own_session:
+            db = self.SessionLocal()
+        try:
+            att = db.query(ProviderValidationAttestation).filter_by(
+                task_id=receipt.task_id if task_id is None else task_id,
+                nonce=receipt.nonce,
+            ).first()
+            if att is None:
+                raise ValueError('No provider attestation matches this receipt (fabricated or invalid).')
+            if att.consumed:
+                raise ValueError('This validation attestation has already been consumed.')
+            if att.canonical_path != canonical_path or att.sha256 != file_hash:
+                raise ValueError('Validation receipt does not match the artifact.')
+            if receipt.canonical_path != canonical_path or receipt.sha256 != file_hash:
+                raise ValueError('Validation receipt does not match the artifact.')
+            if receipt.returncode != 0:
+                raise ValueError('Validation receipt does not prove successful FFmpeg decoding.')
+            if task_id is not None and receipt.task_id != task_id:
+                raise ValueError('Validation receipt does not belong to this provider task.')
+            if not receipt.nonce:
+                raise ValueError('Validation receipt nonce is missing.')
+            update_stmt = (
+                update(ProviderValidationAttestation)
+                .where(
+                    ProviderValidationAttestation.id == att.id,
+                    ProviderValidationAttestation.consumed == False,
+                )
+                .values(consumed=True)
+            )
+            consume_res = db.execute(update_stmt)
+            if consume_res.rowcount != 1:
+                raise ValueError('This validation attestation has already been consumed.')
+            db.flush()
+            return att.id
+        finally:
+            if own_session:
+                db.close()
+
+    def validate_video_with_ffmpeg(
+        self,
+        result_path: str,
+        allowed_output_dir: Optional[str] = None,
+        task_id: Optional[int] = None,
+    ) -> TrustedFFmpegReceipt:
+        """Run actual FFmpeg decoding and return an opaque, non-transferable receipt."""
+        from ai.video_validator import validate_video_file
+
+        canonical_path, file_hash = self.validate_artifact_integrity(result_path, allowed_output_dir)
+        if validate_video_file(canonical_path) is not True:
+            raise ValueError("FFmpeg validation did not return success.")
+        nonce = uuid.uuid4().hex
+        db = self.SessionLocal()
+        try:
+            att = ProviderValidationAttestation(
+                task_id=task_id if task_id is not None else -1,
+                canonical_path=canonical_path,
+                sha256=file_hash,
+                nonce=nonce,
+                consumed=False,
+                created_at=_get_utc_iso(),
+            )
+            db.add(att)
+            db.commit()
+        finally:
+            db.close()
+        return TrustedFFmpegReceipt(
+            canonical_path=canonical_path,
+            sha256=file_hash,
+            returncode=0,
+            task_id=task_id if task_id is not None else -1,
+            nonce=nonce,
+        )
 
 
 class SecurityError(Exception):

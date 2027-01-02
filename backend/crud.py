@@ -640,6 +640,160 @@ def _clear_scene_primary(db: Session, scene_id: int) -> None:
         db.flush()
 
 
+def _immediate_transaction(db: Session):
+    """Context manager owning one explicit SQLite BEGIN IMMEDIATE transaction.
+
+    A dedicated Connection is acquired from the caller's bound engine and
+    ``BEGIN IMMEDIATE`` is issued as the first physical statement before any
+    ORM query.  An ORM Session bound to that Connection uses
+    ``join_transaction_mode="control_fully"`` so that ORM flushes participate
+    in that exact SQLite transaction while the Connection owner holds explicit
+    commit/rollback authority.  The caller's Session is not used for database
+    I/O inside this block; on successful commit its identity map is expired
+    so subsequent reads observe the committed state.
+    """
+    from contextlib import contextmanager
+    from sqlalchemy.orm import Session as OrmSession
+
+    @contextmanager
+    def _manager():
+        if db.bind is None:
+            raise RuntimeError("BEGIN IMMEDIATE requires a Session bound to an Engine.")
+        # The caller may have an implicit autobegin transaction from earlier
+        # reads.  Finalize must not nest BEGIN IMMEDIATE inside that logical
+        # transaction.  Roll back only unflushed caller state (no writes are
+        # expected before this call) so the dedicated connection starts clean.
+        if db.dirty or db.new or db.deleted:
+            raise RuntimeError(
+                "BEGIN IMMEDIATE cannot discard pending caller changes; "
+                "commit or rollback them first."
+            )
+        if db.in_transaction():
+            db.rollback()
+        connection = db.bind.connect()
+        transaction_started = False
+        inner = OrmSession(
+            bind=connection,
+            autocommit=False,
+            autoflush=False,
+            join_transaction_mode="control_fully",
+        )
+        try:
+            # First physical statement on the fresh DBAPI connection.
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            transaction_started = True
+            yield inner
+            inner.flush()
+            # The connection owner commits the exact physical transaction.
+            connection.commit()
+        except BaseException:
+            if transaction_started and connection.in_transaction():
+                connection.rollback()
+            raise
+        finally:
+            inner.close()
+            connection.close()
+            if not transaction_started:
+                db.expire_all()
+            else:
+                # Caller's Session had its logical transaction rolled back;
+                # expire its identity map so later reads reload committed state
+                # while keeping caller-owned instances attached to the Session.
+                db.expire_all()
+
+    return _manager()
+
+
+def finalize_scene_video_for_job(
+    db: Session,
+    job_id: int,
+    worker_id: str,
+    fencing_token: int,
+    file_path: str,
+    before_commit=None,
+) -> Optional[models.SceneVideo]:
+    """Transactionally create (or reuse) a SceneVideo for a generation job.
+
+    Uses a dedicated SQLite BEGIN IMMEDIATE transaction so version allocation,
+    SceneVideo creation, and job linkage are serialized and atomic.  Validates
+    ownership, fencing, active status, and an unexpired lease; returns the
+    existing linked SceneVideo idempotently when already finalized.
+
+    ``before_commit`` is called inside the same transaction with the active
+    session after fencing validation and must return the exact relative path
+    to store in ``SceneVideo.file_path``.  Returning ``None`` aborts
+    finalization without committing.
+    """
+    from datetime import datetime
+
+    def _finalize_in_tx(tx: Session) -> Optional[models.SceneVideo]:
+        job = tx.query(models.VideoGenerationJob).filter_by(id=job_id).first()
+        if not job:
+            return None
+        now = datetime.now()
+        if (
+            job.locked_by != worker_id
+            or job.fencing_token != fencing_token
+            or job.status != "generating"
+            or not job.locked_until
+            or job.locked_until <= now
+        ):
+            return None
+
+        # Idempotent: existing valid linkage
+        if job.scene_video_id is not None:
+            existing = tx.query(models.SceneVideo).filter_by(id=job.scene_video_id).first()
+            if existing is not None and existing.scene_id == job.scene_id:
+                return models.SceneVideo(
+                    id=existing.id,
+                    scene_id=existing.scene_id,
+                    version=existing.version,
+                    file_path=existing.file_path,
+                    is_primary=existing.is_primary,
+                )
+            raise ValueError("Existing SceneVideo linkage is inconsistent.")
+
+        # Allocate version safely inside the serialized write transaction
+        max_version = (
+            tx.query(models.SceneVideo.version)
+            .filter(models.SceneVideo.scene_id == job.scene_id)
+            .order_by(models.SceneVideo.version.desc())
+            .first()
+        )
+        next_version = (max_version[0] if max_version else 0) + 1
+
+        if before_commit is not None:
+            commit_file_path = before_commit(tx, next_version)
+            if commit_file_path is None:
+                return None
+            resolved_file_path = commit_file_path
+        else:
+            resolved_file_path = file_path
+
+        scene_video = models.SceneVideo(
+            scene_id=job.scene_id,
+            version=next_version,
+            file_path=resolved_file_path,
+            is_primary=False,
+        )
+        tx.add(scene_video)
+        tx.flush()
+
+        job.scene_video_id = scene_video.id
+        job.updated_at = now
+        # Return a detached value snapshot; _immediate_transaction owns commit.
+        return models.SceneVideo(
+            id=scene_video.id,
+            scene_id=scene_video.scene_id,
+            version=scene_video.version,
+            file_path=scene_video.file_path,
+            is_primary=scene_video.is_primary,
+        )
+
+    with _immediate_transaction(db) as tx:
+        return _finalize_in_tx(tx)
+
+
 def create_scene_video_upload(
     db: Session,
     scene_id: int,
@@ -2316,12 +2470,17 @@ def claim_pending_job(
 def heartbeat_job(
     db: Session, job_id: int, worker_id: str, fencing_token: int, lease_extension_seconds: int = 30
 ) -> Optional[models.VideoGenerationJob]:
-    """Extend lease for an actively generating job with strict ownership and fencing validation.
+    """Extend lease for an actively leased job with strict ownership and fencing validation.
 
-    Does NOT increment fencing_token. Validates job_id, locked_by, fencing_token,
-    and ensures lease has not expired.
+    Supports every active processing state that requires a lease:
+    submitting, generating, and downloading. Does NOT increment fencing_token.
+    Validates job_id, locked_by, fencing_token, active status, and unexpired lease.
+    Terminal states (completed, failed, cancelled) and non-leased states
+    (pending, submission_unknown) are rejected.
     """
-    from datetime import datetime, timezone, timedelta
+    from datetime import datetime, timedelta
+
+    ACTIVE_LEASED_STATUSES = {"submitting", "generating", "downloading"}
 
     db_job = get_video_generation_job(db, job_id)
     if not db_job:
@@ -2329,7 +2488,7 @@ def heartbeat_job(
 
     now = datetime.now()
     if (
-        db_job.status != "generating"
+        db_job.status not in ACTIVE_LEASED_STATUSES
         or db_job.locked_by != worker_id
         or db_job.fencing_token != fencing_token
         or not db_job.locked_until
@@ -2378,6 +2537,13 @@ def complete_video_generation_job(
         db_job.status = "failed"
         db_job.error_message = error_message
     else:
+        linked_video_id = scene_video_id if scene_video_id is not None else db_job.scene_video_id
+        if linked_video_id is None:
+            raise ValueError("Cannot complete a video generation job without a linked SceneVideo")
+        video = db.query(models.SceneVideo).filter(models.SceneVideo.id == linked_video_id).first()
+        if not video or video.scene_id != db_job.scene_id:
+            raise ValueError("Linked SceneVideo must exist and belong to the same scene")
+        db_job.scene_video_id = linked_video_id
         db_job.status = "completed"
 
     db_job.locked_by = None
@@ -2450,3 +2616,33 @@ def recover_expired_leases(db: Session) -> int:
 
     db.commit()
     return recovered_count
+def associate_provider_job_id(
+    db: Session,
+    job_id: int,
+    worker_id: str,
+    fencing_token: int,
+    provider_job_id: str,
+) -> bool:
+    """Atomically associate a provider job ID with an active generation job under strict fencing control."""
+    from datetime import datetime
+    now = datetime.now()
+
+    try:
+        stmt = (
+            models.VideoGenerationJob.__table__.update()
+            .where(
+                models.VideoGenerationJob.id == job_id,
+                models.VideoGenerationJob.locked_by == worker_id,
+                models.VideoGenerationJob.fencing_token == fencing_token,
+                models.VideoGenerationJob.status == "generating",
+                models.VideoGenerationJob.locked_until > now,
+                (models.VideoGenerationJob.provider_job_id.is_(None)) | (models.VideoGenerationJob.provider_job_id == provider_job_id)
+            )
+            .values(provider_job_id=provider_job_id, updated_at=now)
+        )
+        result = db.execute(stmt)
+        db.commit()
+        return result.rowcount > 0
+    except Exception:
+        db.rollback()
+        raise

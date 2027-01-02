@@ -20,7 +20,7 @@ import tempfile
 import uuid
 import warnings
 from pathlib import Path
-from typing import Tuple
+from typing import Tuple, Optional
 
 from PIL import Image, UnidentifiedImageError
 
@@ -102,11 +102,17 @@ def build_relative_path(
     asset_id: int,
     version: int,
     extension: str,
+    suffix: Optional[str] = None,
 ) -> str:
     """Return a POSIX-style relative path for one reference image version.
 
-    Layout: ``project_{id}/{type}s/{type}_{id}/v{version}_{uuid}{ext}``.
-    The random suffix prevents overwrites and makes guessing paths impractical.
+    Layout: ``project_{id}/{type}s/{type}_{id}/v{version}_{suffix}{ext}``.
+
+    When ``suffix`` is None, a random UUID suffix is generated to prevent
+    overwrites and guessing (used by image uploads). When a deterministic
+    ``suffix`` (e.g. a generation job ID) is supplied, the path is stable
+    across retries, enabling crash-safe idempotent recovery after
+    ``save_file()`` but before database finalization.
     """
     _validate_positive_int(project_id, "project_id")
     _validate_positive_int(asset_id, "asset_id")
@@ -118,10 +124,11 @@ def build_relative_path(
         ext = ".jpg"  # canonicalize; .jpeg and .jpg are the same format
     if ext not in _EXT_TO_MIME:
         raise InvalidImageError(f"Unsupported extension: {extension!r}")
-    unique = uuid.uuid4().hex[:12]
+    if suffix is None:
+        suffix = uuid.uuid4().hex[:12]
     return (
         f"project_{project_id}/{asset_type}s/{asset_type}_{asset_id}/"
-        f"v{version}_{unique}{ext}"
+        f"v{version}_{suffix}{ext}"
     )
 
 

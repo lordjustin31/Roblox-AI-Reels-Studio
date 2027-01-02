@@ -20,6 +20,25 @@ logger = logging.getLogger("JobWorker")
 
 
 
+class LegacyJobProcessor:
+    """Explicit base class/protocol for legacy 1-argument job processors (job_id)."""
+    def __call__(self, job_id: int) -> Any:
+        raise NotImplementedError
+
+
+class JobCancelledError(RuntimeError):
+    """Raised when the worker's lease/ownership is lost during active processing."""
+
+
+class FencedJobProcessor:
+    """Explicit base class/protocol for production fenced job processors (job_id, worker_id, fencing_token)."""
+    def __call__(self, job_id: int, worker_id: str, fencing_token: int) -> Any:
+        raise NotImplementedError
+
+    def set_cancellation_check(self, check: Optional[Callable[[], bool]]) -> None:
+        """Optional cooperative cancellation hook (returns True when lease is lost)."""
+        return None
+
 class JobWorker:
     """Independent video generation worker managing lease claiming, heartbeats, and lifecycle."""
 
@@ -37,6 +56,25 @@ class JobWorker:
         self.lease_duration_seconds = lease_duration_seconds
         self.heartbeat_interval_seconds = heartbeat_interval_seconds
         self.job_processor = job_processor
+        if self.job_processor is not None:
+            obj = self.job_processor
+            is_legacy = isinstance(obj, LegacyJobProcessor) or getattr(obj, "_is_legacy", False)
+            is_fenced = isinstance(obj, FencedJobProcessor) or getattr(obj, "_is_fenced", False)
+
+            # If passed a bound method, check its underlying class/instance or function
+            if not is_legacy and not is_fenced and hasattr(obj, "__self__"):
+                self_obj = obj.__self__
+                is_legacy = isinstance(self_obj, LegacyJobProcessor) or getattr(self_obj, "_is_legacy", False)
+                is_fenced = isinstance(self_obj, FencedJobProcessor) or getattr(self_obj, "_is_fenced", False)
+
+            if not is_legacy and not is_fenced:
+                raise TypeError(
+                    "Job processor must inherit from FencedJobProcessor or LegacyJobProcessor, "
+                    "or explicitly set _is_legacy / _is_fenced flags."
+                )
+            self._is_fenced_processor = is_fenced
+        else:
+            self._is_fenced_processor = False
         self.lock_path = lock_path or os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             "data",
@@ -46,6 +84,7 @@ class JobWorker:
         self._stop_event = threading.Event()
         self._active_job_id: Optional[int] = None
         self._active_fencing_token: Optional[int] = None
+        self._lease_cancelled_event = threading.Event()
         self._singleton_lock = WindowsSingletonLock(self.lock_path)
         self._is_running = False
 
@@ -121,6 +160,7 @@ class JobWorker:
     def _process_claimed_job(self, job_id: int, fencing_token: int) -> None:
         self._active_job_id = job_id
         self._active_fencing_token = fencing_token
+        self._lease_cancelled_event.clear()
 
         heartbeat_stop = threading.Event()
         hb_thread = threading.Thread(
@@ -130,18 +170,33 @@ class JobWorker:
         )
         hb_thread.start()
 
+        processor = self.job_processor
+        if processor is not None and getattr(self, "_is_fenced_processor", False):
+            setter = getattr(processor, "set_cancellation_check", None)
+            if callable(setter):
+                try:
+                    setter(self._is_lease_cancelled)
+                except Exception as exc:
+                    logger.warning("Could not install cancellation check on processor: %s", exc)
+
         success = False
         error_msg = None
         scene_video_id = None
 
         try:
-            processor = self.job_processor
             if processor is not None:
                 import asyncio
-                if asyncio.iscoroutinefunction(processor):
-                    success = asyncio.run(processor(job_id))
+                import inspect
+
+                if getattr(self, "_is_fenced_processor", False):
+                    res = processor(job_id, self.worker_id, fencing_token)
                 else:
-                    success = processor(job_id)
+                    res = processor(job_id)
+
+                if asyncio.iscoroutine(res) or inspect.isawaitable(res):
+                    success = asyncio.run(res)
+                else:
+                    success = res
             else:
                 success = False
                 error_msg = "No job processor configured"
@@ -154,6 +209,19 @@ class JobWorker:
             hb_thread.join(timeout=2.0)
             self._active_job_id = None
             self._active_fencing_token = None
+            if processor is not None and getattr(self, "_is_fenced_processor", False):
+                setter = getattr(processor, "set_cancellation_check", None)
+                if callable(setter):
+                    try:
+                        setter(None)
+                    except Exception:
+                        pass
+
+        # Cooperative cancellation is advisory only; database fencing below is authoritative.
+        cancelled = self._lease_cancelled_event.is_set()
+        if cancelled:
+            success = False
+            error_msg = error_msg or "Lease lost; cancellation requested."
 
         try:
             with database.SessionLocal() as db:
@@ -162,13 +230,23 @@ class JobWorker:
                         db, job_id, self.worker_id, fencing_token, scene_video_id=scene_video_id
                     )
                     logger.info("Successfully completed job ID %d", job_id)
-                else:
+                elif not cancelled:
                     crud.fail_video_generation_job(
                         db, job_id, self.worker_id, fencing_token, error_message=error_msg or "Job generating failed"
                     )
                     logger.info("Marked job ID %d as failed: %s", job_id, error_msg)
+                else:
+                    logger.warning("Skipping stale failure write for cancelled job ID %d.", job_id)
         except Exception as e:
             logger.error("Failed to finalize job ID %d state: %s", job_id, e, exc_info=True)
+
+    def _is_lease_cancelled(self) -> bool:
+        """Return True when heartbeat has rejected this worker's lease."""
+        return self._lease_cancelled_event.is_set()
+
+    def _cancel_active_lease(self) -> None:
+        """Signal cooperative cancellation after heartbeat rejection or error."""
+        self._lease_cancelled_event.set()
 
     def _heartbeat_loop(self, job_id: int, fencing_token: int, stop_event: threading.Event) -> None:
         logger.debug("Heartbeat thread started for job ID %d", job_id)
@@ -184,10 +262,13 @@ class JobWorker:
                     )
                     if not updated:
                         logger.error("Heartbeat rejected for job ID %d! Lost ownership or lease expired.", job_id)
+                        self._cancel_active_lease()
                         break
                     logger.debug("Heartbeat extended lease for job ID %d", job_id)
             except Exception as e:
                 logger.error("Error sending heartbeat for job ID %d: %s", job_id, e)
+                self._cancel_active_lease()
+                break
 
 
 def main():

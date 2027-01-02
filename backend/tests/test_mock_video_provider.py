@@ -7,7 +7,12 @@ from datetime import datetime, timezone, timedelta
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError, DatabaseError
 
-from ai.mock_video_provider import MockVideoProvider, SecurityError, ProviderTaskModel
+from ai.mock_video_provider import (
+    MockVideoProvider,
+    SecurityError,
+    ProviderTaskModel,
+    ProviderValidationAttestation,
+)
 
 
 def test_01_first_initialization(tmp_path):
@@ -187,7 +192,7 @@ def test_08_state_transitions(tmp_path):
     with open(art_file, "w", encoding="utf-8") as f:
         f.write("fake mp4 content")
 
-    with pytest.raises(NotImplementedError, match="Direct task completion requires internal validator boundary"):
+    with pytest.raises(NotImplementedError, match="trusted FFmpeg validation receipt"):
         provider.update_task_status(task.id, "completed", result_path=str(art_file))
 
     # Verify failed completion leaves database state unchanged (still generating)
@@ -271,3 +276,74 @@ def test_11_monotonic_utc_timestamps(tmp_path):
     updated2 = provider.update_task_status(task.id, "failed", error_message="test failure")
     t3 = updated2.updated_at
     assert t3 > t2
+
+
+def test_12_receipt_consumption_rolled_back_on_status_update_failure(tmp_path, monkeypatch):
+    """When task status update fails after receipt consumption, transaction rollback
+    must restore attestation to consumed=False and keep task in generating state."""
+    import ai.video_validator
+
+    db_file = tmp_path / "data" / "provider_state.db"
+    provider = MockVideoProvider(db_path=str(db_file))
+
+    # 1. Create a provider task in generating state
+    task = provider.create_or_get_task("key-rollback-test", "fp-rollback-test")
+    task = provider.update_task_status(task.id, "generating")
+    assert task.status == "generating"
+
+    artifact = tmp_path / "data" / "rollback_test.mp4"
+    artifact.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isomiso2")
+
+    # 2. Generate a valid trusted FFmpeg receipt
+    monkeypatch.setattr(ai.video_validator, "validate_video_file", lambda path: True)
+    receipt = provider.validate_video_with_ffmpeg(str(artifact), task_id=task.id)
+
+    # Verify initial persisted state in a fresh session: consumed=False
+    s0 = provider.SessionLocal()
+    try:
+        att0 = s0.query(ProviderValidationAttestation).filter_by(nonce=receipt.nonce).first()
+        assert att0 is not None
+        assert att0.consumed is False
+    finally:
+        s0.close()
+
+    # 3. Controlled hook: force conditional update failure after receipt consumption.
+    # In update_task_status, _require_trusted_ffmpeg_receipt consumes and flushes the attestation.
+    # Then _get_monotonic_updated_at is evaluated for update_task_stmt.
+    # We hook _get_monotonic_updated_at to prove receipt consumption occurred, then raise.
+    real_get_monotonic = provider._get_monotonic_updated_at
+
+    def _fail_after_receipt_consumed(db, tid):
+        # 3. Confirm receipt consumption already occurred inside this transaction
+        in_tx_att = db.query(ProviderValidationAttestation).filter_by(nonce=receipt.nonce).first()
+        assert in_tx_att is not None
+        assert in_tx_att.consumed is True
+        # 4. Force failure after consumption
+        raise RuntimeError("Forced failure during task status update after receipt consumption")
+
+    monkeypatch.setattr(provider, "_get_monotonic_updated_at", _fail_after_receipt_consumed)
+
+    # 5. Confirm the completion operation fails
+    with pytest.raises(RuntimeError, match="Forced failure during task status update"):
+        provider.update_task_status(
+            task.id,
+            "completed",
+            result_path=str(artifact),
+            trusted_validation=receipt,
+        )
+
+    # 6 & 7. Verify persisted database state using a fresh session
+    fresh_session = provider.SessionLocal()
+    try:
+        # 6. Attestation must be restored to consumed=False by rollback
+        att_fresh = fresh_session.query(ProviderValidationAttestation).filter_by(nonce=receipt.nonce).first()
+        assert att_fresh is not None
+        assert att_fresh.consumed is False
+
+        # 7. Provider task must remain in generating state
+        task_fresh = fresh_session.query(ProviderTaskModel).filter_by(id=task.id).first()
+        assert task_fresh is not None
+        assert task_fresh.status == "generating"
+        assert task_fresh.result_path is None
+    finally:
+        fresh_session.close()

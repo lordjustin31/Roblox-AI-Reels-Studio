@@ -9,6 +9,8 @@ import schemas
 import crud
 import database
 
+from ai.job_worker import JobWorker, LegacyJobProcessor, FencedJobProcessor
+
 
 @pytest.fixture
 def test_db(tmp_path):
@@ -237,6 +239,327 @@ def test_09_existing_scene_video_compatibility(test_db):
 
 def test_10_production_db_untouched():
     """Verify that tests use isolated databases and do not touch production reels_studio.db."""
+def test_12_fenced_provider_association_and_worker_integration(tmp_path):
+    from ai.mock_video_provider import MockVideoProvider
+    import database
+    import crud
+    import schemas
+    import models
+
+    db_path = tmp_path / "data" / "provider_state.db"
+    prov = MockVideoProvider(db_path=str(db_path))
+
+    # Test create_or_get_task idempotency & fingerprint check
+    t1 = prov.create_or_get_task("job-key-100", "fp-hash-123", "Cinematic drone shot")
+    t2 = prov.create_or_get_task("job-key-100", "fp-hash-123", "Cinematic drone shot")
+    assert t1.id == t2.id
+
+    with pytest.raises(ValueError, match="Idempotency conflict"):
+        prov.create_or_get_task("job-key-100", "fp-hash-999", "Different prompt")
+
+    # Test application db association helper
+    test_db_path = tmp_path / "test_app.db"
+    test_engine = database.create_engine(database.URL.create(drivername="sqlite", database=str(test_db_path)))
+    database.Base.metadata.create_all(bind=test_engine)
+    TestSessionLocal = database.sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+    db = TestSessionLocal()
+
+    project = models.Project(title="Proj", status="planning")
+    db.add(project)
+    db.commit()
+    db.refresh(project)
+
+    story = models.Story(project_id=project.id, title="Story", language="en")
+    db.add(story)
+    db.commit()
+    db.refresh(story)
+
+    scene = models.Scene(story_id=story.id, scene_number=1, order_index=0, title="Scene 1")
+    db.add(scene)
+    db.commit()
+    db.refresh(scene)
+
+    job_in = schemas.VideoGenerationJobCreate(provider="mock", prompt="Test prompt", max_retries=2, idempotency_key="job-key-100")
+    job = crud.create_video_generation_job(db, scene.id, job_in)
+
+    claimed = crud.claim_pending_job(db, "worker-alpha", 30)
+    assert claimed.id == job.id
+    assert claimed.status == "generating"
+
+    # Associate provider job id under correct fencing token & worker id
+    success = crud.associate_provider_job_id(db, job.id, "worker-alpha", claimed.fencing_token, f"prov-task-{t1.id}")
+    assert success is True
+
+    db.refresh(job)
+    assert job.provider_job_id == f"prov-task-{t1.id}"
+
+    # Stale worker association attempt (wrong worker or token) should fail
+    success_stale = crud.associate_provider_job_id(db, job.id, "worker-beta", claimed.fencing_token, "prov-task-hack")
+    assert success_stale is False
+
+    db.close()
+    test_engine.dispose()
+def test_15_callback_contract_variants_and_execution(tmp_path):
+    from ai.job_worker import JobWorker, LegacyJobProcessor, FencedJobProcessor
+    import database
+    import crud
+    import schemas
+    import models
+
+    # 1. Invalid registration raises TypeError
+    def invalid_proc(a, b):
+        return True
+
+    with pytest.raises(TypeError, match="Job processor must inherit"):
+        JobWorker(job_processor=invalid_proc)
+
+    db_path = tmp_path / "test_matrix.db"
+    test_engine = database.create_engine(database.URL.create(drivername="sqlite", database=str(db_path)))
+    database.Base.metadata.create_all(bind=test_engine)
+    TestSessionLocal = database.sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+    db = TestSessionLocal()
+
+    project = models.Project(title="Proj", status="planning")
+    db.add(project); db.commit(); db.refresh(project)
+    story = models.Story(project_id=project.id, title="Story", language="en")
+    db.add(story); db.commit(); db.refresh(story)
+    scene = models.Scene(story_id=story.id, scene_number=1, order_index=0, title="Scene 1")
+    db.add(scene); db.commit(); db.refresh(scene)
+
+    job_in = schemas.VideoGenerationJobCreate(provider="mock", prompt="Matrix test", max_retries=2, idempotency_key="matrix-key-1")
+    job = crud.create_video_generation_job(db, scene.id, job_in)
+    claimed = crud.claim_pending_job(db, "worker-matrix", 30)
+
+    orig_session_local = database.SessionLocal
+    database.SessionLocal = TestSessionLocal
+
+    try:
+        # A. Synchronous legacy callback
+        sync_legacy_args = []
+        class SyncLegacy(LegacyJobProcessor):
+            def __call__(self, job_id):
+                sync_legacy_args.append(job_id)
+                return True
+        w_a = JobWorker(job_processor=SyncLegacy())
+        w_a._process_claimed_job(claimed.id, claimed.fencing_token)
+        assert sync_legacy_args == [claimed.id]
+
+        # B. Asynchronous legacy callback
+        async_legacy_args = []
+        class AsyncLegacy(LegacyJobProcessor):
+            async def __call__(self, job_id):
+                async_legacy_args.append(job_id)
+                return True
+        w_b = JobWorker(job_processor=AsyncLegacy())
+        w_b._process_claimed_job(claimed.id, claimed.fencing_token)
+        assert async_legacy_args == [claimed.id]
+
+        # C. Synchronous fenced callback
+        sync_fenced_args = []
+        class SyncFenced(FencedJobProcessor):
+            def __call__(self, job_id, worker_id, fencing_token):
+                sync_fenced_args.append((job_id, worker_id, fencing_token))
+                return True
+        w_c = JobWorker(worker_id="worker-matrix", job_processor=SyncFenced())
+        w_c._process_claimed_job(claimed.id, claimed.fencing_token)
+        assert sync_fenced_args == [(claimed.id, "worker-matrix", claimed.fencing_token)]
+
+        # D. Asynchronous fenced callback
+        async_fenced_args = []
+        class AsyncFenced(FencedJobProcessor):
+            async def __call__(self, job_id, worker_id, fencing_token):
+                async_fenced_args.append((job_id, worker_id, fencing_token))
+                return True
+        w_d = JobWorker(worker_id="worker-matrix", job_processor=AsyncFenced())
+        w_d._process_claimed_job(claimed.id, claimed.fencing_token)
+        assert async_fenced_args == [(claimed.id, "worker-matrix", claimed.fencing_token)]
+
+        # E. Bound synchronous method
+        bound_sync_args = []
+        class BoundSyncObj(LegacyJobProcessor):
+            def my_method(self, job_id):
+                bound_sync_args.append(job_id)
+                return True
+        bs = BoundSyncObj()
+        w_e = JobWorker(job_processor=bs.my_method)
+        w_e._process_claimed_job(claimed.id, claimed.fencing_token)
+        assert bound_sync_args == [claimed.id]
+
+        # F. Bound asynchronous method
+        bound_async_args = []
+        class BoundAsyncObj(FencedJobProcessor):
+            async def my_method(self, job_id, worker_id, fencing_token):
+                bound_async_args.append((job_id, worker_id, fencing_token))
+                return True
+        ba = BoundAsyncObj()
+        w_f = JobWorker(worker_id="worker-matrix", job_processor=ba.my_method)
+        w_f._process_claimed_job(claimed.id, claimed.fencing_token)
+        assert bound_async_args == [(claimed.id, "worker-matrix", claimed.fencing_token)]
+
+        # G. Callable object with synchronous __call__
+        callable_sync_args = []
+        class CallableSync(LegacyJobProcessor):
+            def __call__(self, job_id):
+                callable_sync_args.append(job_id)
+                return True
+        w_g = JobWorker(job_processor=CallableSync())
+        w_g._process_claimed_job(claimed.id, claimed.fencing_token)
+        assert callable_sync_args == [claimed.id]
+
+        # H. Callable object with asynchronous __call__
+        callable_async_args = []
+        class CallableAsync(FencedJobProcessor):
+            async def __call__(self, job_id, worker_id, fencing_token):
+                callable_async_args.append((job_id, worker_id, fencing_token))
+                return True
+        w_h = JobWorker(worker_id="worker-matrix", job_processor=CallableAsync())
+        w_h._process_claimed_job(claimed.id, claimed.fencing_token)
+        assert callable_async_args == [(claimed.id, "worker-matrix", claimed.fencing_token)]
+
+        # I. Internal TypeError does not invoke callback twice (invocation counter = 1, handles as failure)
+        invocations = []
+        class TypeErrorProcessor(LegacyJobProcessor):
+            def __call__(self, job_id):
+                invocations.append(job_id)
+                raise TypeError("Internal side-effect error")
+        w_i = JobWorker(job_processor=TypeErrorProcessor())
+        w_i._process_claimed_job(claimed.id, claimed.fencing_token)
+        assert len(invocations) == 1
+
+    finally:
+        database.SessionLocal = orig_session_local
+        db.close()
+        test_engine.dispose()
+
+
+
+def test_14_worker_crash_recovery_and_idempotency_integration(tmp_path):
+    from ai.mock_video_provider import MockVideoProvider
+    import database
+    import crud
+    import schemas
+    import models
+
+    prov_db_path = tmp_path / "data" / "provider_state.db"
+    prov = MockVideoProvider(db_path=str(prov_db_path))
+
+    # A. Provider task creation succeeds, but application-side association does not happen (simulate crash)
+    fp = "fp-crash-test-999"
+    key = "job-key-crash-1"
+    task1 = prov.create_or_get_task(key, fp, "Prompt crash test")
+    assert task1.status == "pending"
+
+    # B. Worker restarts and resumes, calling create_or_get_task with the SAME idempotency key & fingerprint
+    task2 = prov.create_or_get_task(key, fp, "Prompt crash test")
+
+    # C. Existing provider task is returned rather than creating a duplicate
+    assert task1.id == task2.id
+
+    # D. Application association succeeds, followed by a simulated worker crash
+    test_db_path = tmp_path / "test_app_crash.db"
+    test_engine = database.create_engine(database.URL.create(drivername="sqlite", database=str(test_db_path)))
+    database.Base.metadata.create_all(bind=test_engine)
+    TestSessionLocal = database.sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+    db = TestSessionLocal()
+
+    project = models.Project(title="Proj", status="planning")
+    db.add(project)
+    db.commit()
+    db.refresh(project)
+
+    story = models.Story(project_id=project.id, title="Story", language="en")
+    db.add(story)
+    db.commit()
+    db.refresh(story)
+
+    scene = models.Scene(story_id=story.id, scene_number=1, order_index=0, title="Scene 1")
+    db.add(scene)
+    db.commit()
+    db.refresh(scene)
+
+    job_in = schemas.VideoGenerationJobCreate(provider="mock", prompt="Crash test prompt", max_retries=2, idempotency_key=key)
+    job = crud.create_video_generation_job(db, scene.id, job_in)
+
+    claimed = crud.claim_pending_job(db, "worker-delta", 30)
+    success = crud.associate_provider_job_id(db, job.id, "worker-delta", claimed.fencing_token, f"prov-task-{task1.id}")
+    assert success is True
+
+    db.refresh(job)
+    assert job.provider_job_id == f"prov-task-{task1.id}"
+    db.close()
+    test_engine.dispose()
+
+    # E. Recovery after D: Re-associating with the same provider ID is idempotent and safe; different ID is rejected
+    db2 = TestSessionLocal()
+    success_retry = crud.associate_provider_job_id(db2, job.id, "worker-delta", claimed.fencing_token, f"prov-task-{task1.id}")
+    assert success_retry is True
+
+    success_overwrite = crud.associate_provider_job_id(db2, job.id, "worker-delta", claimed.fencing_token, "prov-task-forged")
+    assert success_overwrite is False
+
+    db2.close()
+    test_engine.dispose()
+
+def test_17_recovery_after_successful_association(tmp_path):
+    from ai.mock_video_provider import MockVideoProvider
+    import database
+    import crud
+    import schemas
+    import models
+
+    prov_db_path = tmp_path / "data" / "provider_state.db"
+    prov = MockVideoProvider(db_path=str(prov_db_path))
+
+    test_db_path = tmp_path / "test_app_assoc_recovery.db"
+    test_engine = database.create_engine(database.URL.create(drivername="sqlite", database=str(test_db_path)))
+    database.Base.metadata.create_all(bind=test_engine)
+    TestSessionLocal = database.sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+    db = TestSessionLocal()
+
+    project = models.Project(title="Proj", status="planning")
+    db.add(project); db.commit(); db.refresh(project)
+    story = models.Story(project_id=project.id, title="Story", language="en")
+    db.add(story); db.commit(); db.refresh(story)
+    scene = models.Scene(story_id=story.id, scene_number=1, order_index=0, title="Scene 1")
+    db.add(scene); db.commit(); db.refresh(scene)
+
+    stable_key = "assoc-recovery-key-1"
+    job_in = schemas.VideoGenerationJobCreate(provider="mock", prompt="Assoc recovery prompt", max_retries=2, idempotency_key=stable_key)
+    job = crud.create_video_generation_job(db, scene.id, job_in)
+
+    claimed = crud.claim_pending_job(db, "worker-alpha", 30)
+    fp = crud._compute_payload_fingerprint(scene.id, job_in.prompt, 0, "mock", None)
+    task1 = prov.create_or_get_task(stable_key, fp, job_in.prompt)
+
+    # 1. Successful initial association
+    success = crud.associate_provider_job_id(db, job.id, "worker-alpha", claimed.fencing_token, f"prov-task-{task1.id}")
+    assert success is True
+    db.refresh(job)
+    assert job.provider_job_id == f"prov-task-{task1.id}"
+    db.close()
+
+    # 2. Simulate interruption after association, recovery/retry cycle
+    db2 = TestSessionLocal()
+    job_row = crud.get_video_generation_job(db2, job.id)
+    # Existing association is preserved
+    assert job_row.provider_job_id == f"prov-task-{task1.id}"
+
+    # 3. Verify provider task is reused through idempotency and no duplicate task is created
+    task_reused = prov.create_or_get_task(stable_key, fp, job_in.prompt)
+    assert task_reused.id == task1.id
+
+    # 4. Verify same-ID reassociation succeeds under valid fencing conditions
+    success_retry = crud.associate_provider_job_id(db2, job.id, "worker-alpha", claimed.fencing_token, f"prov-task-{task1.id}")
+    assert success_retry is True
+
+    # 5. Verify different-ID reassociation / overwrite is rejected
+    success_overwrite = crud.associate_provider_job_id(db2, job.id, "worker-alpha", claimed.fencing_token, "prov-task-forged")
+    assert success_overwrite is False
+
+    db2.close()
+    test_engine.dispose()
+
+
     import os
     backend_dir = os.path.dirname(os.path.abspath(__file__))
     prod_db = os.path.join(backend_dir, "..", "reels_studio.db")
@@ -334,6 +657,135 @@ def test_heartbeat_and_fencing(test_db):
 
     assert crud.heartbeat_job(test_db, claimed.id, 'worker-B', fencing_token=1) is None
     assert crud.heartbeat_job(test_db, claimed.id, 'worker-A', fencing_token=99) is None
+
+
+def test_heartbeat_supported_active_states_and_rejected_terminal_states(test_db):
+    scene = _create_sample_scene(test_db)
+    job_in = schemas.VideoGenerationJobCreate(provider='mock', prompt='Heartbeat states', max_retries=2)
+    crud.create_video_generation_job(test_db, scene.id, job_in)
+    claimed = crud.claim_pending_job(test_db, 'worker-states', 10)
+
+    for active_status in ['submitting', 'generating', 'downloading']:
+        claimed.status = active_status
+        claimed.locked_by = 'worker-states'
+        claimed.locked_until = datetime.now() + timedelta(seconds=10)
+        test_db.commit()
+        old_lease = claimed.locked_until
+        updated = crud.heartbeat_job(
+            test_db, claimed.id, 'worker-states', claimed.fencing_token, lease_extension_seconds=20
+        )
+        assert updated is not None
+        assert updated.status == active_status
+        assert updated.locked_until > old_lease
+        assert updated.fencing_token == claimed.fencing_token
+        assert crud.heartbeat_job(test_db, claimed.id, 'worker-other', claimed.fencing_token) is None
+        assert crud.heartbeat_job(test_db, claimed.id, 'worker-states', claimed.fencing_token + 99) is None
+
+    claimed.locked_until = datetime.now() - timedelta(seconds=1)
+    test_db.commit()
+    assert crud.heartbeat_job(test_db, claimed.id, 'worker-states', claimed.fencing_token) is None
+
+    for rejected_status in ['pending', 'submission_unknown', 'completed', 'failed', 'cancelled']:
+        claimed.status = rejected_status
+        claimed.locked_by = 'worker-states'
+        claimed.locked_until = datetime.now() + timedelta(seconds=30)
+        test_db.commit()
+        assert crud.heartbeat_job(test_db, claimed.id, 'worker-states', claimed.fencing_token) is None
+
+
+def test_immediate_transaction_rollback_and_fencing(tmp_path):
+    db_path = tmp_path / 'immediate_tx.db'
+    engine = database.create_engine(database.URL.create(drivername='sqlite', database=str(db_path)))
+    database.Base.metadata.create_all(bind=engine)
+    Session = database.sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = Session()
+    scene = _create_sample_scene(db)
+    crud.create_video_generation_job(
+        db,
+        scene.id,
+        schemas.VideoGenerationJobCreate(provider='mock', prompt='tx fence', max_retries=2),
+    )
+    claimed = crud.claim_pending_job(db, 'worker-tx', 30)
+    assert claimed.fencing_token == 1
+    job_id = claimed.id
+    fencing_token = claimed.fencing_token
+
+    with pytest.raises(RuntimeError, match='injected failure'):
+        with crud._immediate_transaction(db) as tx:
+            tx.add(models.SceneVideo(scene_id=scene.id, version=1, file_path='uploads/a.mp4'))
+            tx.flush()
+            raise RuntimeError('injected failure')
+
+    assert db.query(models.SceneVideo).filter_by(scene_id=scene.id).count() == 0
+    db.commit()
+
+    sv = crud.finalize_scene_video_for_job(
+        db, job_id, 'worker-tx', fencing_token, 'uploads/projects/1/videos/video_1/v1.mp4'
+    )
+    assert sv is not None
+    assert crud.get_video_generation_job(db, job_id).scene_video_id == sv.id
+    assert db.query(models.SceneVideo).filter_by(scene_id=scene.id).count() == 1
+
+    sv2 = crud.finalize_scene_video_for_job(
+        db, job_id, 'worker-tx', fencing_token, 'uploads/projects/1/videos/video_1/v1.mp4'
+    )
+    assert sv2 is not None and sv2.id == sv.id
+    assert db.query(models.SceneVideo).filter_by(scene_id=scene.id).count() == 1
+
+    assert crud.finalize_scene_video_for_job(db, job_id, 'worker-other', fencing_token, 'x.mp4') is None
+    assert crud.finalize_scene_video_for_job(db, job_id, 'worker-tx', fencing_token + 99, 'x.mp4') is None
+    row = crud.get_video_generation_job(db, job_id)
+    row.status = 'completed'
+    db.commit()
+    assert crud.finalize_scene_video_for_job(db, job_id, 'worker-tx', fencing_token, 'x.mp4') is None
+    assert db.query(models.SceneVideo).filter_by(scene_id=scene.id).count() == 1
+    db.close()
+    engine.dispose()
+
+
+def test_worker_cancellation_hook_blocks_stale_finalization(test_db, tmp_path):
+    from ai.job_worker import JobCancelledError
+
+    scene = _create_sample_scene(test_db)
+    test_engine = test_db.bind
+    TestSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+    s = TestSessionLocal()
+    job_in = schemas.VideoGenerationJobCreate(provider='mock', prompt='Cancel hook', max_retries=2)
+    crud.create_video_generation_job(s, scene.id, job_in)
+    claimed = crud.claim_pending_job(s, 'worker-cancel', 30)
+    s.close()
+
+    observed = {}
+
+    class CancellableProcessor(FencedJobProcessor):
+        def set_cancellation_check(self, check):
+            observed['installed'] = check
+
+        def __call__(self, job_id, worker_id, fencing_token):
+            assert observed['installed'] is not None
+            assert observed['installed']() is False
+            worker._cancel_active_lease()
+            assert observed['installed']() is True
+            raise JobCancelledError('lease lost before irreversible work')
+
+    orig_session_local = database.SessionLocal
+    database.SessionLocal = TestSessionLocal
+    try:
+        worker = JobWorker(
+            worker_id='worker-cancel',
+            job_processor=CancellableProcessor(),
+            lock_path=str(tmp_path / 'cancel.lock'),
+        )
+        worker._process_claimed_job(claimed.id, claimed.fencing_token)
+    finally:
+        database.SessionLocal = orig_session_local
+
+    db = TestSessionLocal()
+    job_row = crud.get_video_generation_job(db, claimed.id)
+    assert job_row.status == 'generating'
+    assert job_row.locked_by == 'worker-cancel'
+    assert job_row.fencing_token == claimed.fencing_token
+    db.close()
 
 
 def test_fencing_token_and_stale_rejection(test_db):
@@ -466,9 +918,10 @@ def test_worker_lifecycle_with_fake_processor(test_db, tmp_path):
 
     processed_jobs = []
 
-    def fake_processor(job_id: int) -> bool:
-        processed_jobs.append(job_id)
-        return True
+    class FakeLegacyProcessor(LegacyJobProcessor):
+        def __call__(self, job_id: int) -> bool:
+            processed_jobs.append(job_id)
+            return True
 
     lock_path = str(tmp_path / 'worker.lock')
     worker = JobWorker(
@@ -476,7 +929,7 @@ def test_worker_lifecycle_with_fake_processor(test_db, tmp_path):
         poll_interval_seconds=0.05,
         lease_duration_seconds=10,
         heartbeat_interval_seconds=1,
-        job_processor=fake_processor,
+        job_processor=FakeLegacyProcessor(),
         lock_path=lock_path,
     )
 
